@@ -2470,11 +2470,10 @@ def _render_segment(
             "+faststart",
         ]
     )
-    if reel_overlay_items:
-        # FFmpeg 8.1.2 has an intermittent libavfilter crash when the
-        # frame-evaluated scale/pad overlay graph is scheduled across filter
-        # worker threads. Serialising this small graph is safer than making a
-        # whole export single-threaded; the encoder remains threaded.
+    if platform == "youtube" or reel_overlay_items:
+        # Bound Stage filter pools as well as Reel overlay graphs. Concurrent
+        # segments otherwise multiply libavfilter threads and can exhaust
+        # worker resources during scale reinitialization. Encoding is unchanged.
         command_base[command_base.index("-filter_complex"):command_base.index("-filter_complex")] = [
             "-filter_threads", "1", "-filter_complex_threads", "1",
         ]
