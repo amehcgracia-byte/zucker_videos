@@ -1084,9 +1084,11 @@ def test_paired_flat_fov_uses_projection_math_for_16x9():
     assert round(v_fov, 3) == 129.058
 
 
-def test_render_segment_falls_back_to_proxy_when_original_decode_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("draft", [False, True])
+def test_proxy_decode_fallback_requires_explicit_draft(tmp_path, monkeypatch, draft):
     monkeypatch.setattr("core.stages.export.sys.platform", "darwin")
     project = create_project("Fallback", str(tmp_path / "Fallback.zuckervid"))
+    project.data["settings"]["export"]["draft"] = draft
     source = tmp_path / "source.mov"
     proxy = tmp_path / "proxy.mp4"
     master = tmp_path / "master.wav"
@@ -1116,7 +1118,8 @@ def test_render_segment_falls_back_to_proxy_when_original_decode_fails(tmp_path,
     monkeypatch.setattr("core.stages.export._run_ffmpeg_progress", fake_progress)
     warnings = []
 
-    rendered_from = _render_segment(
+    def render():
+        return _render_segment(
         project,
         {"clip_path": str(proxy), "source_path": str(source), "clip_start_sec": 1, "master_start_sec": 2, "duration_sec": 3},
         str(master),
@@ -1126,6 +1129,15 @@ def test_render_segment_falls_back_to_proxy_when_original_decode_fails(tmp_path,
         warnings=warnings,
     )
 
+    if not draft:
+        from core.ffmpeg import FFmpegError
+        with pytest.raises(FFmpegError, match="decode failed"):
+            render()
+        assert len(calls) == 2
+        assert all(str(proxy) not in command for command in calls)
+        assert not output.exists()
+        return
+    rendered_from = render()
     assert rendered_from == "proxy"
     assert str(source) in calls[0]
     assert str(source) in calls[1]
@@ -1327,7 +1339,7 @@ def test_copy_trim_video_uses_stream_copy_not_a_reencode(tmp_path, monkeypatch):
 
 def test_segment_worker_count_is_bounded_and_scales_with_cpu(tmp_path, monkeypatch):
     project = create_project("workers", str(tmp_path / "workers.zuckervid"))
-    project.data["settings"]["export"]["segment_workers"] = 2
+    project.data["settings"]["export"]["segment_workers"] = 0  # explicit auto mode
     monkeypatch.setattr("core.stages.export.os", type("FakeOS", (), {
         "cpu_count": staticmethod(lambda: 16),
         "sysconf": staticmethod(lambda key: 1024 ** 3 if key == "SC_PAGE_SIZE" else 16),
