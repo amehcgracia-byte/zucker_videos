@@ -32,7 +32,7 @@ def _run_edit(project, monkeypatch, platform: str) -> None:
     project.data["settings"]["wizard"] = {"platform": platform, "reel_duration_sec": 8.0}
     write_artifact_json(artifact_path(project, "coverage.json"), _coverage(platform))
     monkeypatch.setattr("core.stages.edit._load_or_analyze_beats", lambda *args: {"bars_sec": [0.0, 4.0, 8.0], "sections_sec": []})
-    monkeypatch.setattr("core.stages.edit.validate_plan_camera_source_consistency", lambda _plan: None)
+    monkeypatch.setattr("core.stages.edit.validate_plan_camera_source_consistency", lambda _plan, **_kwargs: None)
     EditStage().run(project, lambda *_args: None)
 
 

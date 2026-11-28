@@ -129,6 +129,8 @@ def register_edit_timeline(app,project,invalidate):
             path=c.get('path') or c.get('clip_path') or c.get('source_path')
             if not path:continue
             candidate={**s,'clip_path':path,'source_path':c.get('source_path') or path,'filename':c.get('filename') or Path(path).name,'clip_start_sec':float(s['master_start_sec'])-float(c.get('offset_sec') or 0) if platform=='youtube' else float(c.get('clip_start_sec') or 0),'clip_offset_sec':float(c.get('offset_sec') or 0)}
+            from core.stages.edit import bind_segment_source
+            candidate=bind_segment_source(candidate,c)
             for key in ('proxy_path','spherical_source_path','spherical_shot','reel_framing','projection','flat_framing','stage_performers','performer_view','performer_evidence','motion','manual_view','performer_view_name','motion_enabled'):
                 candidate.pop(key,None)
                 if c.get(key) is not None:candidate[key]=c[key]
@@ -387,8 +389,9 @@ def register_edit_timeline(app,project,invalidate):
                     if body.get('light_scope','shot') != 'shot':
                         raise ValueError('Lighting changes apply to this shot only')
                     s['video_light']=light
-                from core.stages.edit import _camera_id
-                s['camera_id']=_camera_id(s);data['segments'][i]=s
+                from core.stages.edit import validate_plan_camera_source_consistency, registered_video_sources
+                data['segments'][i]=s
+                validate_plan_camera_source_consistency({"segments": [s]}, sources=registered_video_sources(p))
                 if body.get('performer_roles') is not None:
                     raise ValueError('Use Mark as musician to save an individual view')
                 if body.get('selected_musician_view'):

@@ -444,6 +444,9 @@ def _selectable_reel_clips(project: Project) -> dict[str, Any]:
             "probe": probe,
             "offset_sec": 0.0,
         }
+        for key in ("camera_id", "camera_name", "camera", "camera_label", "camera_model", "camera_make", "make", "model", "manufacturer", "source_id"):
+            if record.get(key) is not None:
+                clip[key] = record[key]
         if record.get("reel_framing"):
             clip["reel_framing"] = record["reel_framing"]
         selected.append(clip)

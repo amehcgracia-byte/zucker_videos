@@ -1220,11 +1220,8 @@ def replace_slots(project: Project, rejected: list[int]) -> dict[str, Any]:
                 new_segment.pop(field,None)
                 if candidate.get(field) is not None:new_segment[field]=candidate[field]
         new_segment["filename"] = candidate.get("filename") or Path(str(new_segment["clip_path"])).name
-        new_segment["camera_id"] = _camera_id({
-            "source_path": new_segment["source_path"],
-            "filename": new_segment["filename"],
-            "projection": candidate.get("projection"),
-        })
+        from core.stages.edit import bind_segment_source
+        new_segment = bind_segment_source(new_segment, candidate)
         if candidate.get("motion"):
             new_segment["motion"] = candidate["motion"]
         if platform == "youtube":

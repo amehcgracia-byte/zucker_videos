@@ -255,7 +255,10 @@ class EditStage(Stage):
             plan = _youtube_multicam_plan(coverage, beats, project.data.get("settings", {}), recorded_moves=recorded_moves, progress_callback=progress_callback, shot_ready=getattr(self, "shot_ready", None), filler_bank=filler_bank)
         write_artifact_json(artifact_path(project, "beats.json"), beats)
         plan["edit_plan_algorithm_version"] = EDIT_PLAN_ALGORITHM_VERSION
-        validate_plan_camera_source_consistency(plan)
+        if plan.get("platform") == "reel":
+            validate_plan_camera_source_consistency(plan, sources=registered_video_sources(project))
+        else:
+            validate_plan_camera_source_consistency(plan)
         write_artifact_json(artifact_path(project, "edit_plan.json"), plan)
         progress_callback(100, t("edit_plan_ready"))
         return self.outputs(project)
@@ -265,7 +268,12 @@ def load_edit_plan(project: Project) -> dict[str, Any]:
     """Load edit_plan.json."""
     with artifact_path(project, "edit_plan.json").open("r", encoding="utf-8") as fh:
         plan = json.load(fh)
-    validate_plan_camera_source_consistency(plan)
+    sources = registered_video_sources(project) if plan.get("platform") == "reel" else None
+    recover_legacy_reel_identities(plan, sources or [])
+    if sources is not None:
+        validate_plan_camera_source_consistency(plan, sources=sources)
+    else:
+        validate_plan_camera_source_consistency(plan)
     return plan
 
 
@@ -685,6 +693,7 @@ def _reel_promo_plan_pass(
                 "filename": source.get("filename") or Path(str(source.get("path") or "video")).name,
                 "projection": source.get("projection"),
                 "camera_id": _camera_id(source),
+                "source_id": _source_id(source),
                 "single_source_continuous": True,
                 "single_source_continuous_group": "single-source-reel",
             })
@@ -777,6 +786,7 @@ def _reel_promo_plan_pass(
             "filename": source.get("filename") or Path(str(source.get("path") or "video")).name,
             "projection": source.get("projection"),
             "camera_id": _camera_id(source),
+                "source_id": _source_id(source),
         }
         role = _source_role(source)
         segment["editorial_subject"] = option["identity"]
@@ -2448,6 +2458,7 @@ def _segment_from_source(
         # later plan transformation from carrying a camera label over to a
         # different source.
         "camera_id": _camera_id(source),
+        "source_id": _source_id(source),
         "reel_framing": source.get("reel_framing"),
         "director_quality": source.get("director_quality"),
     }
@@ -3202,17 +3213,83 @@ def _camera_id_from_render_path(segment: dict[str, Any]) -> str:
     })
 
 
-def validate_plan_camera_source_consistency(plan: dict[str, Any]) -> None:
-    """Fail fast when a plan label and its render source identify cameras differently."""
+IDENTITY_FIELDS = ("camera_id", "camera_name", "camera", "camera_label", "camera_model", "camera_make", "make", "model", "manufacturer")
+
+
+def registered_video_sources(project: Project) -> list[dict[str, Any]]:
+    """Resolve identities from ingest, never from a neighbouring edited shot."""
+    return [{**record, "source_path": record.get("path"),
+             "path": (record.get("normalized") or {}).get("path") or record.get("path"),
+             "projection": record.get("projection") or (record.get("probe") or {}).get("projection")}
+            for record in project.data.get("inputs", {}).get("videos", [])]
+
+
+def bind_segment_source(segment: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    """Replace source-scoped identity as one unit; preserve the authored clock."""
+    result = dict(segment)
+    for key in (*IDENTITY_FIELDS, "source_id"):
+        result.pop(key, None)
+        if source.get(key) is not None:
+            result[key] = source[key]
+    result["camera_id"] = _camera_id(source)
+    result["source_id"] = _source_id(source)
+    return result
+
+
+def _registered_segment_source(segment, sources):
+    source_path = str(segment.get("source_path") or segment.get("clip_path") or "")
+    clip_path = str(segment.get("clip_path") or source_path)
+    matches = [source for source in sources
+               if source_path == str(source.get("source_path") or source.get("path") or "")
+               and clip_path in {str(source.get("source_path") or ""), str(source.get("path") or "")}]
+    return matches[0] if len(matches) == 1 else None
+
+
+def recover_legacy_reel_identities(plan, sources):
+    """Repair only the pre-binding Reel label bug with an intact ingest pair.
+
+    A UUID used to mean an Uploads directory, not a camera. Recovery requires
+    BOTH persisted paths to match one ingest record, and the obsolete label to
+    be an upload in this same project. Never repair arbitrary camera labels,
+    bound plans, ambiguous records or mismatched original/proxy pairs.
+    """
+    if plan.get("platform") != "reel":
+        return
+    upload_ids = {Path(str(s.get("source_path") or "")).parent.name.lower() for s in sources
+                  if Path(str(s.get("source_path") or "")).parent.parent.name.lower() in {"uploads", "wizarduploads"}}
+    replacements = []
+    for i, segment in enumerate(plan.get("segments") or []):
+        old = str(segment.get("camera_id") or "").lower()
+        source = _registered_segment_source(segment, sources)
+        if (not segment.get("source_id") and source is not None and old in upload_ids
+                and re.fullmatch(r"[0-9a-f]{32}", old)):
+            replacements.append((i, bind_segment_source(segment, source)))
+    # Validate the entire reconstructed document before exposing it to export.
+    candidate = {**plan, "segments": [dict(s) for s in plan.get("segments") or []]}
+    for i, segment in replacements:
+        candidate["segments"][i] = segment
+    validate_plan_camera_source_consistency(candidate, sources=sources)
+    for i, segment in replacements:
+        plan["segments"][i] = segment
+        LOGGER.warning("Recovered legacy Reel source identity at shot %s from registered ingest paths", i)
+
+
+def validate_plan_camera_source_consistency(plan: dict[str, Any], *, sources=None) -> None:
+    """Check the render pair and its camera against independent ingest records."""
     for index, segment in enumerate(plan.get("segments") or []):
         camera_id = str(segment.get("camera_id") or "").strip().lower()
-        # Hand-authored/export fixture plans from older projects may omit the
-        # optional label entirely.  There is nothing to compare in that case;
-        # the invariant applies whenever a camera_id is present.
         if not camera_id:
             continue
-        render_camera = _camera_id_from_render_path(segment).strip().lower()
-        if camera_id != render_camera:
+        registered = _registered_segment_source(segment, sources) if sources else None
+        if sources and registered is None:
+            raise ValueError(f"Edit plan camera/source mismatch at segment {index}: original/proxy pair is not registered")
+        render_camera = (_camera_id(registered) if registered else _camera_id_from_render_path(segment)).strip().lower()
+        path = Path(str(segment.get("source_path") or segment.get("clip_path") or ""))
+        if (sources is None and plan.get("platform") != "reel" and not segment.get("source_id")
+                and path.parent.parent.name.lower() in {"uploads", "wizarduploads"}
+                and re.fullmatch(r"[0-9a-f]{32}", path.parent.name.lower())):
+            render_camera = path.parent.name.lower()
+        if camera_id != render_camera or (registered and segment.get("source_id") and segment["source_id"] != _source_id(registered)):
             raise ValueError(
                 f"Edit plan camera/source mismatch at segment {index}: "
                 f"camera_id={camera_id!r}, render_source_camera={render_camera!r}, "
@@ -3256,7 +3333,8 @@ def _camera_id(source: dict[str, Any]) -> str:
         "edited", "edit", "audio", "refine", "sessions", "session", "projects", "project",
     }
     parent = path.parent.name.strip().lower()
-    if parent not in generic:
+    upload_folder = path.parent.parent.name.lower() in {"uploads", "wizarduploads"} and bool(re.fullmatch(r"[0-9a-fA-F-]{32,36}", parent))
+    if parent not in generic and not upload_folder:
         return parent
     # A spherical VID source and a flat phone VID source are different
     # physical cameras even when both share the filename family.

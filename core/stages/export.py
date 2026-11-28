@@ -75,7 +75,7 @@ TARGET_EXPORT_TIMESCALE = 30_000
 # against the filter's instance name ("v360@sphere"), NOT the bare "@id" suffix.
 # Targeting just "sphere" silently matches nothing, freezing all 360 motion.
 SPHERE_V360_LABEL = "v360@sphere"
-EXPORT_SEGMENT_RECIPE_VERSION = 25
+EXPORT_SEGMENT_RECIPE_VERSION = 26  # no final-quality fallback to analysis proxies
 # v17 adds byte-level and full-shot attestation to segment sidecars.  A file
 # with a copied/reused sidecar is no longer accepted if its bytes or authored
 # motion fields differ from the current render.
@@ -288,7 +288,7 @@ def _render_flat_video_transitions(
         current = out
         current_duration += next_duration - join_duration
     filters.append(f"[{current}]format=yuv420p[vout]")
-    command = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-nostdin", *inputs,
+    command = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-filter_threads", "1", "-filter_complex_threads", "1", *inputs,
                "-filter_complex", ";".join(filters), "-map", "[vout]", "-an", "-c:v", "libx264",
                "-preset", "veryfast", "-b:v", str(video_bitrate), "-r", "30", "-pix_fmt", "yuv420p",
                "-movflags", "+faststart", str(output_path)]
@@ -317,6 +317,7 @@ class SegmentRenderError(FFmpegError):
     """A render failure with enough context to be actionable in the UI."""
 
     def __init__(self, index: int, source_path: str, cause: BaseException, required_bytes: int = 0) -> None:
+        self.render_cause = cause
         self.segment_index = int(index)
         self.source_path = str(source_path)
         self.exit_code = getattr(cause, "exit_code", None)
@@ -683,7 +684,7 @@ def _round_to_frame(seconds: float, fps: float = TARGET_EXPORT_FPS) -> float:
 def _segment_worker_count(project: Project, segment_count: int) -> int:
     """Choose a bounded worker count without turning every FFmpeg into a fork bomb."""
     configured = int(project.data.get("settings", {}).get("export", {}).get("segment_workers", 2) or 0)
-    if configured > 2:
+    if configured > 0:
         return max(1, min(configured, segment_count or 1, 8))
     cpu_count = max(2, int(os.cpu_count() or 2))
     # FFmpeg itself uses several threads. Half the logical CPUs is a useful
@@ -745,6 +746,7 @@ def _render_plan(
     progress_callback: ProgressCallback,
     required_space: int | None = None,
     master_window_start: float | None = None,
+    *, _serial_resource_retry: bool = False,
 ) -> None:
     required_space = required_space or _required_export_space_bytes(
         _plan_duration(segments) + INTRO_DURATION + OUTRO_DURATION,
@@ -822,7 +824,7 @@ def _render_plan(
                               f"360 render source ready: {Path(str(info.get('source_path'))).name}")
         phase_times["source_prepare_sec"] = round(time.perf_counter() - source_prepare_started, 3)
         phase_times["source_proxy_count"] = len(spherical_sources)
-        segment_workers = _segment_worker_count(project, len(render_segments))
+        segment_workers = 1 if _serial_resource_retry else _segment_worker_count(project, len(render_segments))
         _append_export_log(
             project,
             f"PLAN segments={len(render_segments)} workers={segment_workers} "
@@ -1118,8 +1120,24 @@ def _render_plan(
             "phases": phase_times,
             "segments": sorted(render_stats, key=lambda item: item["index"]),
         }
+    except SegmentRenderError as exc:
+        # The executor has joined every in-flight encoder before this retry.
+        # Reuse verified segment caches, same sources, bitrate and geometry.
+        if _serial_resource_retry or segment_workers <= 1 or not _resource_exhaustion(exc):
+            raise
+        _append_export_log(project, "Resource exhaustion: retrying once with one segment worker; quality and sources unchanged")
+        return _render_plan(project, segments, master_path, output_path, platform,
+                            video_bitrate, warnings, progress_callback, required_space,
+                            master_window_start, _serial_resource_retry=True)
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _resource_exhaustion(error):
+    text = (str(error) + "\n" + str(getattr(error, "render_cause", "")) + "\n" + "\n".join(getattr(error, "stderr_tail", []) or [])).lower()
+    return any(marker in text for marker in (
+        "resource temporarily unavailable", "cannot allocate memory", "pthread_create",
+        "failed to configure output pad", "error reinitializing filters"))
 
 
 def _render_360_plan(
@@ -2470,13 +2488,10 @@ def _render_segment(
             "+faststart",
         ]
     )
-    if platform == "youtube" or reel_overlay_items:
-        # Bound Stage filter pools as well as Reel overlay graphs. Concurrent
-        # segments otherwise multiply libavfilter threads and can exhaust
-        # worker resources during scale reinitialization. Encoding is unchanged.
-        command_base[command_base.index("-filter_complex"):command_base.index("-filter_complex")] = [
-            "-filter_threads", "1", "-filter_complex_threads", "1",
-        ]
+    # Bound filter pools for every segment, including plain Reels.
+    command_base[command_base.index("-filter_complex"):command_base.index("-filter_complex")] = [
+        "-filter_threads", "1", "-filter_complex_threads", "1",
+    ]
     command_base.extend(SDR_OUTPUT_ARGS)
     def render(command: list[str]) -> None:
         if native_motion:
@@ -2511,7 +2526,7 @@ def _render_segment(
             if output_path.exists():
                 output_path.unlink()
             proxy_path = source.get("proxy_path")
-            if native_motion or not proxy_path or proxy_path == source["source_path"]:
+            if not _export_draft(project) or native_motion or not proxy_path or proxy_path == source["source_path"]:
                 if hardware_error is None:
                     raise
                 raise FFmpegError(f"{fallback_exc}\nFallback after h264_videotoolbox failed with: {hardware_error}") from fallback_exc
@@ -3022,7 +3037,7 @@ def _verify_or_rebuild_segment(
         except FFmpegError as rerender_error:
             source_info = _segment_source_info(project, segment)
             proxy_path = source_info.get("proxy_path")
-            if not proxy_path or proxy_path == source_info.get("source_path"):
+            if not _export_draft(project) or not proxy_path or proxy_path == source_info.get("source_path"):
                 raise FFmpegError(f"{rerender_error}\nInitial verification failure: {first_error}") from rerender_error
             tmp_segment.unlink(missing_ok=True)
             commands = command_recorder if command_recorder is not None else []
@@ -3100,6 +3115,11 @@ def _publish_rendered_segment(source: Path, destination: Path) -> None:
 
 
 def _run_ffmpeg_progress(command: list[str], duration: float, label: str, progress: ProgressCallback | None) -> None:
+    # Source preparation and final overlay graphs share the same thread cap.
+    if any(flag in command for flag in ("-filter_complex", "-vf")):
+        for flag in ("-filter_threads", "-filter_complex_threads"):
+            if flag not in command:
+                command[1:1] = [flag, "1"]
     # A pipe that is drained only after stdout reaches EOF can deadlock when
     # FFmpeg emits enough errors. Spool diagnostics on the selected work disk.
     with working_temporary_file() as error_log:
@@ -4252,6 +4272,8 @@ def _segment_source_info(project: Project, segment: dict[str, Any]) -> dict[str,
         normalized = record.get("normalized") or {}
         candidates = {str(record.get("path") or ""), str(normalized.get("path") or "")}
         if segment_source in candidates or segment_proxy in candidates:
+            if segment_source and segment_proxy and not {segment_source, segment_proxy} <= candidates:
+                raise ValueError("Render source and proxy belong to different registered videos")
             return {
                 "source_path": str(record.get("path") or segment_source or segment_proxy),
                 "proxy_path": str(normalized.get("path") or segment_proxy),
