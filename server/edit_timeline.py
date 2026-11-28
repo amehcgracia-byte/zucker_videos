@@ -117,6 +117,13 @@ def register_edit_timeline(app,project,invalidate):
         from core.shot_review import _review_candidate_pool,_candidate_covers_slot
         from core.stages.cut import load_coverage
         s=data['segments'][index];platform=data.get('platform') or p.data.get('settings',{}).get('wizard',{}).get('platform') or 'reel'
+        if platform == 'reel':
+            from core.stages.edit import registered_video_sources, recover_legacy_reel_identities
+            registered=registered_video_sources(p)
+            if registered:
+                current={'platform':'reel','segments':[copy.deepcopy(s)]}
+                recover_legacy_reel_identities(current,registered)
+                s=current['segments'][0]
         try:pool,_=_review_candidate_pool(load_coverage(p),data['segments'],s,platform)
         except (OSError,ValueError,KeyError):pool=[]
         out=[dict(s)];seen={(str(s.get('clip_path')),json.dumps(s.get('spherical_shot'),sort_keys=True))}

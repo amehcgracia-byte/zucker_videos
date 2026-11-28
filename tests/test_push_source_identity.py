@@ -39,6 +39,13 @@ def test_real_segment_9_camera_choice_replaces_identity_and_preserves_other_shot
  # Legacy neighbouring UUID labels are independently recoverable, without changing paths or cuts.
  restored=load_edit_plan(p);validate_plan_camera_source_consistency(restored,sources=pool)
  assert (p.artifacts_dir/'edit_plan.json').exists()
+ # Saving a movement on an un-swapped legacy shot must also remain usable.
+ doc=c.get('/api/v1/edit/shot?index=0').json
+ response=c.patch('/api/v1/edit/shot',json=dict(project_id=str(p.folder),revision=doc['revision'],index=0,choice=0,edit_component='movement',movement=False))
+ assert response.status_code==200,response.json
+ fresh=json.loads((p.artifacts_dir/'edit_plan.json').read_text())
+ assert fresh['segments'][0]['source_path']==plan['segments'][0]['source_path']
+ assert fresh['segments'][0]['camera_id']==_camera_id(pool[0])
 
 
 def test_forged_pair_and_bound_wrong_camera_are_rejected():
