@@ -5789,6 +5789,13 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
         folder = str(body.get("path") or "").strip()
         if not folder:
             return error_response("bad_request", "path is required", 400)
+        # Completed WizardJob.result may point at the clean MP4 removed after
+        # captions were published. Reopening must recover the persisted final
+        # manifest, never a previous job's process-local result.
+        if (state.wizard.status().get("status") in {"running", "cancelling"}
+                or (state.composition.status(state.project) or {}).get("status") in {"running", "cancelling"}
+                or not state.wizard.reset()):
+            return error_response("wizard_busy", "Wait for active work before opening a project", 409)
         try:
             state.composition.reset()
             state.project = load_project(folder)
