@@ -666,10 +666,26 @@ class WizardRunner:
     def render_review(self, project: Project | None) -> WizardJob:
         """Resume a completed edit plan after the user approves its shots."""
         with self._lock:
-            if not project or not self._job or self._job.status != "waiting_review":
+            if not project:
                 raise RuntimeError("There is no shot review waiting to render")
             if self._thread and self._thread.is_alive():
                 raise RuntimeError("A video is already being processed")
+            if not self._job or self._job.status != "waiting_review" or not same_project_path(self._job.project_path, str(project.folder)):
+                # A fresh Owner worker has no WizardJob. Resume the authored
+                # plan from disk; do not prepare/sync/edit the footage again.
+                plan = artifact_path(project, "edit_plan.json")
+                if (project.data.get("stages", {}).get("edit", {}).get("status") != "done"
+                        or not plan.is_file() or not json.loads(plan.read_text()).get("segments")):
+                    raise RuntimeError("There is no shot review waiting to render")
+                if self._job and self._job.status in {"running", "cancelling"}:
+                    raise RuntimeError("A video is already being processed")
+                if self._job:
+                    _release_job_project_lock(self._job)
+                job = WizardJob(id="current", status="waiting_review", stage="review", progress=70)
+                _attach_project(job, project)
+                if not _acquire_job_project_lock(job, project):
+                    raise RuntimeError("This project's pipeline is already active")
+                self._job = job
             job = self._job
             thread = threading.Thread(target=self._render_review_job, args=(job, project), daemon=True, name="zucker-review-render")
             self._thread = thread
