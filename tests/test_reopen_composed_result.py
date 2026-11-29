@@ -22,3 +22,22 @@ def test_reopening_serves_persisted_caption_export_not_stale_completed_job(tmp_p
  runner._job=WizardJob(id='active',status='running',project_path=str(p.folder))
  assert c.post('/api/v1/wizard/projects/open',json={'path':str(p.folder)}).status_code==409
  assert runner._job.id=='active'
+
+
+def test_fresh_runner_resumes_saved_review_and_rejects_active_work(tmp_path,monkeypatch):
+ from unittest.mock import MagicMock
+ from server import wizard
+ p=create_project('Saved shots',str(tmp_path/'saved.zuckervid'))
+ p.data['stages']['edit']['status']='done';p.save()
+ atomic_write_json(p.artifacts_dir/'edit_plan.json',{'segments':[{'clip_path':'fixture.mp4','duration_sec':2}]})
+ thread=MagicMock();thread.is_alive.return_value=False
+ monkeypatch.setattr(wizard.threading,'Thread',lambda **kwargs:thread)
+ runner=WizardRunner();job=runner.render_review(p)
+ assert job.status=='waiting_review' and job.project_path==str(p.folder)
+ thread.start.assert_called_once()
+ runner.reset()
+ runner._job=WizardJob(id='busy',status='running')
+ try:runner.render_review(p)
+ except RuntimeError:pass
+ else:raise AssertionError('Active work accepted')
+ assert runner._job.id=='busy'
