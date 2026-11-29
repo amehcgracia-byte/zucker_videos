@@ -12,9 +12,9 @@ def test_editing_and_remembering_one_musician_changes_only_selected_shot(tmp_pat
 
     monkeypatch.setenv("ZUCKER_DATA_ROOT", str(tmp_path / "data"))
     p=create_project("One shot",str(tmp_path / "OneShot.zuckervid"))
-    a=tmp_path/"camera-one.mp4";a.touch()
-    b=tmp_path/"camera-two.mp4";b.touch()
-    p.data["inputs"]["videos"]=[{"path":str(a),"probe":{}},{"path":str(b),"probe":{}}]
+    a=tmp_path/"camera-one.mp4";a.write_bytes(b"distinct-camera-one")
+    b=tmp_path/"camera-two.mp4";b.write_bytes(b"distinct-camera-two")
+    p.data["inputs"]["videos"]=[{"path":str(a),"filename":a.name,"probe":{}},{"path":str(b),"filename":b.name,"probe":{}}]
     p.data["inputs"]["master"]={"path":"master.wav"}
     p.data["settings"]["edit"]["camera_types"]={str(a):"fixed",str(b):"fixed"}
     p.save()
@@ -82,9 +82,9 @@ def test_switching_camera_discards_old_camera_specific_motion(tmp_path, monkeypa
 
     monkeypatch.setenv("ZUCKER_DATA_ROOT", str(tmp_path / "data"))
     p=create_project("Switch",str(tmp_path/"Switch.zuckervid"))
-    a=tmp_path/"camera-one.mp4";a.touch()
-    b=tmp_path/"camera-two.mp4";b.touch()
-    p.data["inputs"]["videos"]=[{"path":str(a),"probe":{}},{"path":str(b),"probe":{}}]
+    a=tmp_path/"camera-one.mp4";a.write_bytes(b"distinct-camera-one")
+    b=tmp_path/"camera-two.mp4";b.write_bytes(b"distinct-camera-two")
+    p.data["inputs"]["videos"]=[{"path":str(a),"filename":a.name,"probe":{}},{"path":str(b),"filename":b.name,"probe":{}}]
     p.data["settings"]["edit"]["camera_types"]={str(a):"fixed",str(b):"fixed"}
     p.save()
     old=[{"source_path":str(a),"clip_path":str(a),"clip_start_sec":i,"master_start_sec":i,

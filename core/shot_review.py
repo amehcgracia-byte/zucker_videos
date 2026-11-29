@@ -864,7 +864,7 @@ def _thumbnail_asset(root: Path, index: int, segment: dict[str, Any], color_prof
     timestamp = float(segment.get("clip_start_sec") or 0.0) + max(0.1, float(segment.get("duration_sec") or 0.1)) / 2.0
     from core.storage import cache_mtime_ns
     source_mtime = cache_mtime_ns(Path(source)) if Path(source).exists() else 0
-    pose = json.dumps({**({"review_canvas":segment.get("review_canvas"),"review_layout":segment.get("review_layout"),"treatment":segment.get("reel_mix_treatment"),"subject_center":segment.get("reel_subject_center")} if segment.get("review_canvas") else {}), **({"color_profile":color_profile} if color_profile else {}), **_review_pose_for_cache(segment),**({"flat_framing":segment["flat_framing"]} if segment.get("flat_framing") else {})}, sort_keys=True)
+    pose = json.dumps({**({"review_canvas":segment.get("review_canvas"),"review_layout":segment.get("review_layout"),"treatment":segment.get("reel_mix_treatment"),"subject_center":segment.get("reel_subject_center")} if segment.get("review_canvas") else {}), **({"color_profile":color_profile} if color_profile else {}), **_review_pose_for_cache(segment),**({"flat_framing":segment["flat_framing"]} if segment.get("flat_framing") else {}),**({"flat_crop_version":2} if segment.get("flat_framing") and segment.get("review_canvas")=="reel" else {})}, sort_keys=True)
     key = hashlib.sha256(f"{source}|{source_mtime}|{timestamp:.4f}|{pose}".encode()).hexdigest()[:20]
     return source, timestamp, root / f"shot-{index:04d}-{key}.jpg"
 

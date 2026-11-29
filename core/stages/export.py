@@ -4087,7 +4087,7 @@ def _segment_filtergraph(
         filters.append(source_filter)
     if segment and segment.get("flat_framing") and not segment.get("spherical_shot"):
         from core.flat_framing import filtergraph
-        filters.append(filtergraph(segment["flat_framing"]))
+        filters.append(filtergraph(segment["flat_framing"], aspect_ratio=9/16 if platform=="reel" and not reel_letterbox_filter else None))
     base_filter = _base_video_filter(platform)
     if motion_filter and "zoompan=" in motion_filter and platform in {"youtube", "reel_horizontal"} and not (segment or {}).get("flat_framing"):
         # Preserve native 4K detail until the animated crop; downscaling to

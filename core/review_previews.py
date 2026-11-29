@@ -54,6 +54,8 @@ def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
         "video_light": segment.get("video_light"), "light_settings": project.data.get("settings", {}).get("edit", {}).get("video_light"),
         "shot": segment.get("spherical_shot") or {}, "motion": segment.get("motion") or {}, "flat_framing":segment.get("flat_framing"),
     }, sort_keys=True, default=str)
+    if segment.get('flat_framing') and segment.get('review_canvas')=='reel':
+        identity += ':reel-flat-crop-v2'
     # Preserve legacy cache keys for unchanged shots. Explicitly stationary
     # shots have different render inputs.
     if segment.get("motion_enabled") is False:
