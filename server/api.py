@@ -5768,6 +5768,9 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
             return jsonify(_project_wizard_status(state.project))
         return jsonify(status)
 
+    from server.editor_state import register as register_editor_recovery
+    register_editor_recovery(app,state,_require_project,_json_body,error_response)
+
     @app.get("/api/v1/wizard/projects")
     def api_wizard_projects() -> Response:
         projects = list_projects()
