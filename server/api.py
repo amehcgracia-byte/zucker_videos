@@ -1804,7 +1804,17 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
             return False
         if status == "idle":
             status = _project_wizard_status(project).get("status")
-        return status == "waiting_review"
+        if status == "waiting_review":
+            return True
+        # A failed export does not invalidate the authored plan. After cold
+        # recovery its short preview caches may need rebuilding; preserve the
+        # export failure while allowing review when no processing is active.
+        stages=project.data.get("stages") or {}
+        return (status == "failed" and stages.get("export", {}).get("status") == "failed"
+                and all(stages.get(name, {}).get("status") == "done" for name in ("cut", "edit"))
+                and not any(stage.get("status") in {"running", "failed"}
+                            for name,stage in stages.items() if name != "export")
+                and (project.artifacts_dir/"edit_plan.json").is_file())
 
     @app.get("/api/v1/wizard/review")
     def api_wizard_review() -> Response:

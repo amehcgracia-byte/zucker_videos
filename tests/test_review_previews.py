@@ -182,3 +182,27 @@ def test_reel_preview_uses_vertical_export_canvas_and_thumbnail(project,tmp_path
     info=_probe(output)
     assert (int(info['width']),int(info['height']))==(270,480)
     assert output.is_file()
+
+
+def test_failed_export_does_not_block_recovered_authored_shot_preview(project,tmp_path):
+    from core.project import file_record,atomic_write_json
+    from server.api import create_app
+    video=_video(tmp_path/'recovered-camera.mp4','320x180',1)
+    project.data['inputs']['videos']=[file_record(video)]
+    project.data['settings']['wizard']={'platform':'reel'}
+    for stage in ('ingest','cut','edit'):project.data['stages'][stage]['status']='done'
+    project.data['stages']['export'].update(status='failed',error='previous encoder failure')
+    segment={'source_path':video,'clip_path':video,'clip_start_sec':0,'duration_sec':.5,'master_start_sec':0}
+    atomic_write_json(project.artifacts_dir/'edit_plan.json',{'platform':'reel','segments':[segment]})
+    project.save();before=(project.artifacts_dir/'edit_plan.json').read_bytes()
+    client=create_app(project_path=str(project.folder)).test_client()
+    recovered=client.application.config['ZUCKER_STATE'].project
+    for stage in ('ingest','cut','edit'):recovered.data['stages'][stage]['status']='done'
+    recovered.data['stages']['export'].update(status='failed',error='previous encoder failure')
+    recovered.save()
+    assert client.get('/api/v1/wizard/status').json['status']=='failed'
+    response=client.get('/api/v1/wizard/review/preview/0')
+    assert response.status_code==200,response.json
+    assert b'ftyp'in response.data[:16]
+    assert (project.artifacts_dir/'edit_plan.json').read_bytes()==before
+    assert client.get('/api/v1/wizard/status').json['status']=='failed' # preserve real export error
