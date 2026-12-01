@@ -60,8 +60,19 @@ def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
     # shots have different render inputs.
     if segment.get("motion_enabled") is False:
         identity += ":stationary"
+    if segment.get("review_full_shot") is True:
+        identity += ":full-shot-v1"
     key = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
     return preview_root(project) / f"preview-{index:04d}-{key}.mp4"
+
+
+def preview_duration(segment):
+    duration = max(.1, float(segment.get('duration_sec') or .1))
+    if segment.get('review_full_shot') is True:
+        if duration > 30:
+            raise ValueError('Full-shot review is limited to 30 seconds per shot')
+        return duration
+    return min(3., duration)
 
 
 def _master_audio(project):
@@ -82,7 +93,7 @@ def _attach_master_audio(project, segment, video, ffmpeg):
     master = _master_audio(project)
     if master is None:
         return
-    duration = min(3., max(.1, float(segment.get('duration_sec') or .1)))
+    duration = preview_duration(segment)
     start = float(segment.get('master_start_sec') or 0.)
     temporary = video.with_name(video.stem + '.audio.mp4')
     filters = ([f'adelay={round(-start*1000)}:all=1'] if start < 0 else [])
@@ -159,7 +170,7 @@ def _render_reel(project, segment, output, ffmpeg):
         source_filter=export._export_source_filter({'projection':segment.get('projection') or 'equirect'}, segment['spherical_shot'])
     from core.video_light import resolved_reel_profile
     graph=_reel_graph(project,segment,resolved_reel_profile(project,segment),source_filter=source_filter)
-    duration=min(3.,max(.1,float(segment.get('duration_sec') or .1)))
+    duration=preview_duration(segment)
     command=[ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-y',
              '-ss',str(segment.get('clip_start_sec') or 0),'-t',str(duration),'-i',source,
              '-filter_complex',graph,'-map','[v]',*_ENCODE,str(output)]
@@ -172,7 +183,7 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
     from core.video_light import stage_review_profile
     color = stage_review_profile(project, segment)
     source = _source_for(segment)
-    duration = min(3.0, max(0.1, float(segment.get("duration_sec") or 0.1)))
+    duration = preview_duration(segment)
     if segment.get("spherical_shot"):
         # 360 hold: the review photo's framing, now in motion.
         sphere, _ = _existing_sphere_source(project, segment)
@@ -208,7 +219,7 @@ def _render_sphere_motion(project: Project, segment: dict[str, Any], output: Pat
     source, size = _existing_sphere_source(project, segment)
     if not size:
         raise RuntimeError(f"Could not read the 360 source {source}")
-    duration = min(3.0, max(0.1, float(segment.get("duration_sec") or 0.1)))
+    duration = preview_duration(segment)
     frames = max(1, int(round(duration * PREVIEW_FPS)))
     # Same pose sampler choice as the export renderer.
     sampler = ((lambda seconds: _v360_motion_at(shot, duration, seconds))

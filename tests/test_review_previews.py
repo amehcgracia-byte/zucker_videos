@@ -206,3 +206,20 @@ def test_failed_export_does_not_block_recovered_authored_shot_preview(project,tm
     assert b'ftyp'in response.data[:16]
     assert (project.artifacts_dir/'edit_plan.json').read_bytes()==before
     assert client.get('/api/v1/wizard/status').json['status']=='failed' # preserve real export error
+
+
+def test_full_shot_preview_preserves_hover_cache_and_complete_master(project,tmp_path):
+    source=_video(tmp_path/'whole-shot.mp4','320x180',5)
+    master=tmp_path/'master.wav'
+    subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','sine=frequency=660:duration=6',str(master)],check=True)
+    project.data['inputs']['master']={'path':str(master)}
+    segment={'source_path':source,'clip_path':source,'clip_start_sec':0,'duration_sec':4.5,'master_start_sec':1}
+    hover=review_previews.render_preview(project,0,segment)
+    full=review_previews.render_preview(project,0,{**segment,'review_full_shot':True})
+    assert hover!=full
+    assert abs(float(_probe(hover)['duration'])-3)<.2
+    assert abs(float(_probe(full)['duration'])-4.5)<.2
+    subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(full),'-map','0:v:0','-map','0:a:0','-f','null','-'],check=True)
+    assert review_previews.preview_path(project,0,segment)==hover
+    with pytest.raises(ValueError,match='30 seconds'):
+        review_previews.preview_duration({**segment,'duration_sec':31,'review_full_shot':True})

@@ -2030,12 +2030,17 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
         segments = _review_segments(project)
         if index < 0 or index >= len(segments):
             return error_response("not_found", "No such review shot", 404)
-        path = review_previews.preview_path(project, index, segments[index])
+        segment = dict(segments[index])
+        if request.args.get('full') == '1':
+            if float(segment.get('duration_sec') or 0) > 30:
+                return error_response('preview_limit', 'Full-shot review is limited to 30 seconds per shot', 400)
+            segment['review_full_shot'] = True
+        path = review_previews.preview_path(project, index, segment)
         if not path.is_file():
             if not can_prepare_review(project):
                 return error_response("wizard_busy", "Previews are made while reviewing shots", 409)
             try:
-                path = review_previews.render_preview(project, index, segments[index])
+                path = review_previews.render_preview(project, index, segment)
             except Exception as exc:
                 LOGGER.warning("Review preview %s failed: %s", index, exc)
                 return error_response("preview_failed", "This shot preview could not be made", 500)
