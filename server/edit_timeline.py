@@ -84,10 +84,13 @@ def roll(data,kind,index,at):
             if rp:resize_picture(rp,float(r['end'])-at,'start')
         l['end']=at;r['start']=at;data.update(dirty=True,revision=int(data.get('revision',0))+1)
 
-def validated_shot_keyframes(raw, duration):
+def validated_shot_keyframes(raw, duration, projection_preset="linear"):
     from core.camera_moves import normalize_recorded_samples, MAX_RECORDED_YAW_RATE_DEG_PER_SEC
     if not isinstance(raw, list) or not 2 <= len(raw) <= 32:
         raise ValueError('Use between 2 and 32 movement keyframes')
+    from core.spherical_view import normalize_projection_preset
+    preset=normalize_projection_preset(projection_preset)
+    lo,hi=(70,100) if preset=='dewarp' else (30,170) if preset in ('megaview','ultrawide','crystal_ball') else (30,110)
     previous = None
     for frame in raw:
         if not isinstance(frame, dict) or set(frame) != {'t','yaw','pitch','fov'}:
@@ -95,7 +98,7 @@ def validated_shot_keyframes(raw, duration):
         if any(type(frame[k]) not in (int,float) or not math.isfinite(frame[k]) for k in frame):
             raise ValueError('Use finite movement keyframe values')
         t,yaw,pitch,fov = (frame[k] for k in ('t','yaw','pitch','fov'))
-        if not (0 <= t <= duration and -360 <= yaw <= 360 and -45 <= pitch <= 45 and 30 <= fov <= 110):
+        if not (0 <= t <= duration+1e-5 and -360 <= yaw <= 360 and -45 <= pitch <= 45 and lo <= fov <= hi):
             raise ValueError('Movement keyframes must stay inside this shot and its normal camera view')
         if previous is not None:
             dt=t-previous['t']
@@ -424,9 +427,9 @@ def register_edit_timeline(app,project,invalidate):
                         s['spherical_shot'].pop('curve',None)
                         s['spherical_shot'].update(type='manual',shot_id='manual')
                     else:
-                        curve=validated_shot_keyframes(frames,float(s['duration_sec']))
+                        curve=validated_shot_keyframes(frames,float(s['duration_sec']),s['spherical_shot'].get('projection_preset','linear'))
                         s['spherical_shot'].update(type='recorded_move',shot_id='recorded_move',
-                            curve=curve,projection_preset='linear',runtime_motion_enabled=movement)
+                            curve=curve,runtime_motion_enabled=movement)
                         s['spherical_shot'].pop('hold_motion_rate_deg_per_sec',None)
                 if 'video_light' in body:
                     from core.video_light import validate as validate_light

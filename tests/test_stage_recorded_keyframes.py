@@ -60,3 +60,10 @@ def test_curve_saved_per_shot_and_restored(tmp_path,monkeypatch):
     assert wide.status_code==200,wide.json
     wide_pose=reopened.get('/api/v1/edit/shot?index=0').json['pose']
     assert wide_pose['projection_preset']=='ultrawide' and wide_pose['fov']==170
+
+
+def test_ui_rounded_endpoint_and_wide_recorded_fov():
+    assert validated_shot_keyframes(CURVE,2.-1e-14)==CURVE
+    wide=[{**frame,'fov':170} for frame in CURVE]
+    assert validated_shot_keyframes(wide,2.,'ultrawide')==wide
+    with pytest.raises(ValueError):validated_shot_keyframes(wide,2.,'linear')
