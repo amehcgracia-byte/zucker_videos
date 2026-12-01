@@ -5943,6 +5943,13 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
         status = state.composition.status() or state.wizard.status()
         if status.get("status") == "idle" and state.project:
             status = _project_wizard_status(state.project)
+            # A completed export survives edit invalidation and process restart.
+            # Download the existing manifest result; do not mark edits fresh,
+            # launch work, or reuse another project's in-memory WizardJob.
+            if not status.get("result"):
+                saved = _latest_media_result(state, state.project)
+                if saved:
+                    status = {**status, "result": saved}
         result = status.get("result") or {}
         path = result.get("path")
         if not path:

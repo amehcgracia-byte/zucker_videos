@@ -41,3 +41,23 @@ def test_fresh_runner_resumes_saved_review_and_rejects_active_work(tmp_path,monk
  except RuntimeError:pass
  else:raise AssertionError('Active work accepted')
  assert runner._job.id=='busy'
+
+
+def test_idle_reopen_can_download_last_completed_manifest_without_marking_edit_fresh(tmp_path,monkeypatch):
+ monkeypatch.setenv('ZUCKER_DATA_ROOT',str(tmp_path/'data'))
+ p=create_project('R2 reopen',str(tmp_path/'data/Projects/R2.zuckervid'))
+ final=p.exports_dir/'completed.mp4';final.write_bytes(b'persisted completed R2 video')
+ manifest=p.artifacts_dir/'export_manifest.json';atomic_write_json(manifest,{'exports':[{'path':str(final),'platform':'youtube'}]})
+ p.data['stages']['export'].update(status='stale',outputs={'export_manifest':str(manifest)});p.save()
+ c=api.create_app(str(p.folder),dev=True).test_client()
+ response=c.get('/api/v1/wizard/result');assert response.status_code==200
+ assert response.data==final.read_bytes()
+ assert json.loads(p.json_path.read_text())['stages']['export']['status']=='stale'
+
+
+def test_missing_saved_export_is_not_fabricated_on_idle_reopen(tmp_path,monkeypatch):
+ monkeypatch.setenv('ZUCKER_DATA_ROOT',str(tmp_path/'data'))
+ p=create_project('Missing',str(tmp_path/'data/Projects/Missing.zuckervid'))
+ manifest=p.artifacts_dir/'export_manifest.json';atomic_write_json(manifest,{'exports':[{'path':str(p.exports_dir/'gone.mp4')}]})
+ p.data['stages']['export'].update(status='stale',outputs={'export_manifest':str(manifest)});p.save()
+ assert api.create_app(str(p.folder),dev=True).test_client().get('/api/v1/wizard/result').status_code==404
