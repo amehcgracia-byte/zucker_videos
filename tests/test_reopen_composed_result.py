@@ -61,3 +61,13 @@ def test_missing_saved_export_is_not_fabricated_on_idle_reopen(tmp_path,monkeypa
  manifest=p.artifacts_dir/'export_manifest.json';atomic_write_json(manifest,{'exports':[{'path':str(p.exports_dir/'gone.mp4')}]})
  p.data['stages']['export'].update(status='stale',outputs={'export_manifest':str(manifest)});p.save()
  assert api.create_app(str(p.folder),dev=True).test_client().get('/api/v1/wizard/result').status_code==404
+
+
+def test_running_render_does_not_fall_back_to_previous_export(tmp_path,monkeypatch):
+ monkeypatch.setenv('ZUCKER_DATA_ROOT',str(tmp_path/'data'))
+ p=create_project('Active',str(tmp_path/'data/Projects/Active.zuckervid'))
+ final=p.exports_dir/'previous.mp4';final.write_bytes(b'previous')
+ manifest=p.artifacts_dir/'export_manifest.json';atomic_write_json(manifest,{'exports':[{'path':str(final)}]})
+ p.data['stages']['export'].update(status='stale',outputs={'export_manifest':str(manifest)});p.save()
+ runner=WizardRunner();runner._job=WizardJob(id='active',status='running',project_path=str(p.folder));monkeypatch.setattr(api,'WizardRunner',lambda:runner)
+ assert api.create_app(str(p.folder),dev=True).test_client().get('/api/v1/wizard/result').status_code==404
