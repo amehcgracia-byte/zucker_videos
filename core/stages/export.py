@@ -18,6 +18,7 @@ import math
 import threading
 import time
 from pathlib import Path
+from fractions import Fraction
 from core.storage import data_root, working_temporary_file
 from typing import Any
 
@@ -75,7 +76,7 @@ TARGET_EXPORT_TIMESCALE = 30_000
 # against the filter's instance name ("v360@sphere"), NOT the bare "@id" suffix.
 # Targeting just "sphere" silently matches nothing, freezing all 360 motion.
 SPHERE_V360_LABEL = "v360@sphere"
-EXPORT_SEGMENT_RECIPE_VERSION = 26  # no final-quality fallback to analysis proxies
+EXPORT_SEGMENT_RECIPE_VERSION = 27  # exact normalized flat CFR30 seek; never reuse legacy rendered segments
 # v17 adds byte-level and full-shot attestation to segment sidecars.  A file
 # with a copied/reused sidecar is no longer accepted if its bytes or authored
 # motion fields differ from the current render.
@@ -2459,6 +2460,7 @@ def _render_segment(
         source["source_path"],
         render_segment,
         duration,
+        source_probe=segment_probe,
     )
     if native_motion:
         command_base = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
@@ -2766,6 +2768,10 @@ def _stream_copy_eligible(
         return False
     source = _segment_source_info(project, segment)
     probe = source.get("probe") or {}
+    # The old stream-copy cut may snap to a preceding keyframe while still
+    # passing duration checks. Use the decoded render for exact-grid windows.
+    if _flat_cfr30_frame_window(segment, probe) is not None:
+        return False
     codec = str(probe.get("video_codec") or probe.get("codec_name") or "").lower()
     fps = float(probe.get("fps") or 0.0)
     width = int(probe.get("width") or 0)
@@ -3067,7 +3073,67 @@ def _verify_or_rebuild_segment(
             return command_line
 
 
-def _segment_video_command_base(ffmpeg: str, clip_path: str, segment: dict[str, Any], duration: float) -> list[str]:
+def _flat_cfr30_frame_window(segment: dict[str, Any], probe: dict[str, Any]) -> tuple[int, int] | None:
+    """Recover the exact 30fps grid encoded in normalized six-decimal cuts.
+
+    This is a time-grid contract, not proof that an arbitrary source is CFR.
+    Keep spherical, retimed, unnormalized and non-30fps paths unchanged.
+    """
+    if (_spherical_shot(segment) is not None or segment.get("projection") not in (None, "", "flat")
+            or probe.get("projection") not in (None, "", "flat")
+            or probe.get("cfr") is not True or probe.get("fps") != 30
+            or segment.get("placeholder") or float(segment.get("playback_speed", 1.0)) != 1.0):
+        return None
+    count=segment.get("frame_count")
+    if type(count) is not int or count < 1:
+        return None
+    start=float(segment.get("clip_start_sec", -1))
+    length=float(segment.get("duration_sec", -1))
+    if not math.isfinite(start) or not math.isfinite(length) or start < 0:
+        return None
+    frame=round(start * 30)
+    # _round_to_frame serializes to six decimal places; recover the integer
+    # tick, not the rounded number which can already be later than the PTS.
+    if abs(start-frame/30)>0.00000051 or abs(length-count/30)>0.00000051:
+        return None
+    return frame,count
+
+
+def _flat_cfr30_seek_arguments(clip_path: str, segment: dict[str, Any],
+                               probe: dict[str, Any]) -> tuple[str, str] | None:
+    window=_flat_cfr30_frame_window(segment,probe)
+    if window is None:return None
+    try:
+        metadata=ffprobe(clip_path)
+        stream=next(s for s in metadata.get("streams",[]) if s.get("codec_type")=="video"
+                    and not (s.get("disposition") or {}).get("attached_pic"))
+        base=Fraction(stream["time_base"])
+        # Actual source metadata must agree. An integral 30fps tick and
+        # zero start avoid extrapolating to fractional container cadence.
+        if (base<=0 or (Fraction(1,30)/base).denominator!=1
+                or Fraction(stream["avg_frame_rate"])!=30 or Fraction(stream["r_frame_rate"])!=30
+                or int(stream["start_pts"])!=0 or Fraction(stream["start_time"])!=0
+                or Fraction(metadata["format"]["start_time"])!=0):
+            return None
+    except (FFmpegError,OSError,KeyError,ValueError,TypeError,ZeroDivisionError,StopIteration):
+        return None
+    frame,count=window
+    # Seek at/before the selected tick, end at/after the exclusive final tick.
+    # The existing -frames:v and cadence filter cap the output frame count.
+    seek_us=frame*1_000_000//30
+    end_us=-(-(frame+count)*1_000_000//30)
+    def seconds(us):
+        return f"{us//1_000_000}.{us%1_000_000:06d}"
+    return seconds(seek_us),seconds(end_us-seek_us)
+
+
+def _segment_video_command_base(ffmpeg: str, clip_path: str, segment: dict[str, Any], duration: float,
+                                *, source_probe: dict[str, Any] | None = None) -> list[str]:
+    exact=_flat_cfr30_seek_arguments(clip_path,segment,source_probe or {})
+    seek,length=exact if exact is not None else (
+        f"{float(segment['clip_start_sec']):.3f}",
+        f"{duration * float(segment.get('playback_speed', 1.0)):.3f}",
+    )
     return [
         ffmpeg,
         "-y",
@@ -3078,9 +3144,9 @@ def _segment_video_command_base(ffmpeg: str, clip_path: str, segment: dict[str, 
         "-progress",
         "pipe:1",
         "-ss",
-        f"{float(segment['clip_start_sec']):.3f}",
+        seek,
         "-t",
-        f"{duration * float(segment.get('playback_speed', 1.0)):.3f}",
+        length,
         "-i",
         str(Path(clip_path)),
     ]
