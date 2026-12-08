@@ -65,6 +65,23 @@ def _flat_full_shot_window(project, segment):
     return None
 
 
+def _flat_stage_preview_speed(project: Project, segment: dict[str, Any]) -> float:
+    """Keep the flat Stage review at the same source speed as the export.
+
+    Other review layouts retain their old rendering contract until separately
+    certified. The master excerpt is still measured on the authored timeline.
+    """
+    if (project.data.get("settings", {}).get("wizard", {}).get("platform") != "youtube"
+            or segment.get("review_canvas") == "reel"
+            or segment.get("spherical_shot")
+            or segment.get("projection") not in (None, "", "flat")):
+        return 1.0
+    speed = float(segment.get("playback_speed", 1.0))
+    if not 0.5 <= speed <= 2.0:
+        raise ValueError("Invalid shot playback speed")
+    return speed
+
+
 def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
     from core.shot_review import _source_for
     from core.storage import cache_mtime_ns
@@ -81,6 +98,9 @@ def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
         "video_light": segment.get("video_light"), "light_settings": project.data.get("settings", {}).get("edit", {}).get("video_light"),
         "shot": segment.get("spherical_shot") or {}, "motion": segment.get("motion") or {}, "flat_framing":segment.get("flat_framing"),
     }, sort_keys=True, default=str)
+    speed = _flat_stage_preview_speed(project, segment)
+    if speed != 1.0:
+        identity += f":flat-stage-retime-v1:{speed:.6f}"
     if segment.get('flat_framing') and segment.get('review_canvas')=='reel':
         identity += ':reel-flat-crop-v2'
     # Preserve legacy cache keys for unchanged shots. Explicitly stationary
@@ -213,6 +233,7 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
     color = stage_review_profile(project, segment)
     source = _source_for(segment)
     duration = preview_duration(segment)
+    speed = _flat_stage_preview_speed(project, segment)
     exact = None
     registered = _flat_full_shot_window(project, segment)
     if registered is not None:
@@ -238,14 +259,15 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
         if motion and "zoompan=" in motion and not segment.get("flat_framing"):
             base = base.replace("1920:1080", "3840:2160")
         from core.flat_framing import filtergraph
-        steps = [export._color_filter(color) if color else None, filtergraph(segment["flat_framing"]) if segment.get("flat_framing") else None, base, f"fps={int(export.TARGET_EXPORT_FPS)}", motion,
+        steps = [f"setpts=(PTS-STARTPTS)/{speed:.6f}" if speed != 1.0 else None,
+                 export._color_filter(color) if color else None, filtergraph(segment["flat_framing"]) if segment.get("flat_framing") else None, base, f"fps={int(export.TARGET_EXPORT_FPS)}", motion,
                  f"scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}", f"fps={fps}"]
         video_filter = ",".join(step for step in steps if step)
         # Preserve the export movement, at preview geometry rather than 4K.
         video_filter = (video_filter.replace("3840:2160", "960:540")
                         .replace("1920:1080", "480:270").replace("1920x1080", "480x270"))
     seek, length = exact if exact is not None else (
-        f"{float(segment.get('clip_start_sec') or 0.0):.3f}", f"{duration:.3f}")
+        f"{float(segment.get('clip_start_sec') or 0.0):.3f}", f"{duration * speed:.3f}")
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                "-ss", seek, "-t", length,
                "-i", source, "-vf", video_filter, *_ENCODE,
