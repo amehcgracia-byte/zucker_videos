@@ -38,6 +38,33 @@ def preview_root(project: Project) -> Path:
     return root
 
 
+def _flat_full_shot_window(project, segment):
+    """Use registered metadata only; cache identity must never probe a file."""
+    if (segment.get("review_full_shot") is not True
+            or segment.get("review_canvas") == "reel"
+            or project.data.get("settings", {}).get("wizard", {}).get("platform") != "youtube"):
+        return None
+    from core.shot_review import _source_for
+    from core.stages.export import _flat_cfr30_frame_window
+    source = _source_for(segment)
+    for record in project.data.get("inputs", {}).get("videos", []):
+        normalized = record.get("normalized") or {}
+        metadata = (record if str(record.get("path")) == source else
+                    normalized if str(normalized.get("path")) == source else None)
+        if metadata is None:
+            continue
+        probe = metadata.get("probe") or {}
+        candidate = dict(segment)
+        if "frame_count" not in candidate:
+            duration = float(candidate.get("duration_sec") or 0)
+            if not 0 < duration <= 30:
+                return None
+            candidate["frame_count"] = round(duration * 30)
+        if _flat_cfr30_frame_window(candidate, probe) is not None:
+            return candidate, probe
+    return None
+
+
 def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
     from core.shot_review import _source_for
     from core.storage import cache_mtime_ns
@@ -62,6 +89,8 @@ def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
         identity += ":stationary"
     if segment.get("review_full_shot") is True:
         identity += ":full-shot-v1"
+        if _flat_full_shot_window(project, segment) is not None:
+            identity += ":exact-flat-cfr30-v2"
     key = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
     return preview_root(project) / f"preview-{index:04d}-{key}.mp4"
 
@@ -88,12 +117,12 @@ def _audio_identity(project):
     return [str(path), stat.st_size, stat.st_mtime_ns]
 
 
-def _attach_master_audio(project, segment, video, ffmpeg):
+def _attach_master_audio(project, segment, video, ffmpeg, *, duration_override=None):
     """Mux only this short excerpt as AAC; never use the camera microphone."""
     master = _master_audio(project)
     if master is None:
         return
-    duration = preview_duration(segment)
+    duration = preview_duration(segment) if duration_override is None else duration_override
     start = float(segment.get('master_start_sec') or 0.)
     temporary = video.with_name(video.stem + '.audio.mp4')
     filters = ([f'adelay={round(-start*1000)}:all=1'] if start < 0 else [])
@@ -177,13 +206,22 @@ def _render_reel(project, segment, output, ffmpeg):
     subprocess.run(command,check=True,capture_output=True,timeout=120)
 
 
-def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg: str) -> None:
+def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg: str) -> float | None:
     from core.shot_review import _source_for, _thumbnail_filter
     from core.stages import export
     from core.video_light import stage_review_profile
     color = stage_review_profile(project, segment)
     source = _source_for(segment)
     duration = preview_duration(segment)
+    exact = None
+    registered = _flat_full_shot_window(project, segment)
+    if registered is not None:
+        candidate, probe = registered
+        exact = export._flat_cfr30_seek_arguments(source, candidate, probe)
+    fps = PREVIEW_FPS
+    if exact is not None:
+        duration = float(candidate["duration_sec"])
+        fps = int(export.TARGET_EXPORT_FPS)
     if segment.get("spherical_shot"):
         # 360 hold: the review photo's framing, now in motion.
         sphere, _ = _existing_sphere_source(project, segment)
@@ -201,15 +239,19 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
             base = base.replace("1920:1080", "3840:2160")
         from core.flat_framing import filtergraph
         steps = [export._color_filter(color) if color else None, filtergraph(segment["flat_framing"]) if segment.get("flat_framing") else None, base, f"fps={int(export.TARGET_EXPORT_FPS)}", motion,
-                 f"scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}", f"fps={PREVIEW_FPS}"]
+                 f"scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}", f"fps={fps}"]
         video_filter = ",".join(step for step in steps if step)
         # Preserve the export movement, at preview geometry rather than 4K.
         video_filter = (video_filter.replace("3840:2160", "960:540")
                         .replace("1920:1080", "480:270").replace("1920x1080", "480x270"))
+    seek, length = exact if exact is not None else (
+        f"{float(segment.get('clip_start_sec') or 0.0):.3f}", f"{duration:.3f}")
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-               "-ss", f"{float(segment.get('clip_start_sec') or 0.0):.3f}", "-t", f"{duration:.3f}",
-               "-i", source, "-vf", video_filter, *_ENCODE, str(output)]
+               "-ss", seek, "-t", length,
+               "-i", source, "-vf", video_filter, *_ENCODE,
+               *(["-frames:v", str(candidate["frame_count"])] if exact is not None else []), str(output)]
     subprocess.run(command, check=True, capture_output=True, timeout=120)
+    return duration if exact is not None else None
 
 
 def _render_sphere_motion(project: Project, segment: dict[str, Any], output: Path, ffmpeg: str) -> None:
@@ -253,13 +295,14 @@ def render_preview(project: Project, index: int, segment: dict[str, Any]) -> Pat
         ffmpeg = locate_executable("ffmpeg") or "ffmpeg"
         temporary = output.with_name(f"{output.stem}.{threading.get_ident()}.tmp.mp4")
         try:
+            exact_duration = None
             if _native_motion(segment):
                 _render_sphere_motion(project, segment, temporary, ffmpeg)
             elif segment.get("review_canvas") == "reel":
                 _render_reel(project, segment, temporary, ffmpeg)
             else:
-                _render_flat(project, segment, temporary, ffmpeg)
-            _attach_master_audio(project, segment, temporary, ffmpeg)
+                exact_duration = _render_flat(project, segment, temporary, ffmpeg)
+            _attach_master_audio(project, segment, temporary, ffmpeg, duration_override=exact_duration)
             if not temporary.is_file() or temporary.stat().st_size == 0:
                 raise RuntimeError("FFmpeg completed without producing a preview")
             os.replace(temporary, output)
