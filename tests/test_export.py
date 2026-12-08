@@ -445,7 +445,7 @@ def test_render_segment_uses_original_source_with_proxy_metadata(tmp_path, monke
     assert commands[0][commands[0].index("-video_track_timescale") + 1] == "30000"
 
 
-def test_spherical_proxy_fallback_keeps_v360_sendcmd(tmp_path, monkeypatch):
+def test_explicit_registered_proxy_fallback_uses_static_v360_without_sendcmd(tmp_path, monkeypatch):
     project = create_project("Spherical proxy", str(tmp_path / "Spherical proxy.zuckervid"))
     source = tmp_path / "source.mp4"
     proxy = tmp_path / "proxy.mp4"
@@ -458,6 +458,10 @@ def test_spherical_proxy_fallback_keeps_v360_sendcmd(tmp_path, monkeypatch):
     record["cache_key"] = "spherical-clip"
     record["normalized"] = {"path": str(proxy), "cache_key": "spherical-clip", "kind": "proxy"}
     project.data["inputs"]["videos"] = [record]
+    # Fake media here only tests the explicit force_proxy branch. Do not
+    # run the full spherical intermediate constructor on b"input".
+    monkeypatch.setattr("core.stages.export._spherical_export_source_info",
+                        lambda project, info, segment, progress=None: (info, False))
     commands = []
     monkeypatch.setattr("core.stages.export._ffmpeg_path", lambda: "ffmpeg")
     monkeypatch.setattr("core.stages.export._watermark_path", lambda: None)
@@ -650,8 +654,14 @@ def test_spherical_pan_steps_keep_angle_increments_small():
     pan_yaws = [float(part["spherical_shot"]["yaw"]) for part in parts if part["spherical_shot"].get("type") == "pan"]
     deltas = [abs(((b - a + 540) % 360) - 180) for a, b in zip([20.0, *pan_yaws], pan_yaws)]
 
-    assert pan_yaws == []
-    assert deltas == []
+    # An explicitly enabled intershot sweep is not a static hold.
+    assert pan_yaws and len(pan_yaws) <= 12
+    assert all(0 < delta <= 10 for delta in deltas)
+    assert pan_yaws[-1] <= 100.0
+    assert abs(sum(p["duration_sec"] for p in parts)-6.0) < 1e-5
+    segments[1]["spherical_shot"]["sweep_enabled"] = False
+    assert not any(p["spherical_shot"].get("type") == "pan"
+                   for p in _expand_spherical_render_segments(segments))
 
 
 def test_shortest_yaw_delta_crossing_zero_takes_short_positive_path():
@@ -714,6 +724,10 @@ def test_continuous_spherical_segments_keep_cut_count_flat():
 
     render_segments = _continuous_spherical_render_segments(segments)
 
+    assert len(render_segments) == len(segments)
+    assert "previous_shot" not in render_segments[1]["spherical_shot"]
+    segments[1]["spherical_shot"].update(sweep_enabled=True, intershot_sweep=True)
+    render_segments = _continuous_spherical_render_segments(segments)
     assert len(render_segments) == len(segments)
     assert render_segments[1]["spherical_shot"]["previous_shot"]["type"] == "singer"
 
@@ -927,8 +941,11 @@ def test_shot_wider_than_the_old_rectilinear_cap_is_no_longer_clamped_to_190():
 def test_normal_landmark_fov_stays_natural_and_reaches_v360_unchanged_when_in_range():
     assert _effective_flat_fov({"type": "drummer", "fov": 73.3}) == 73.3
     assert _effective_flat_fov({"type": "singer", "fov": 95.0}) == 95.0
-    assert _effective_flat_fov({"type": "audience", "fov": 111.4}) == 111.4
-    assert "output=sg" in _export_source_filter({"projection": "equirect"}, {"type": "audience", "fov": 260})
+    assert _effective_flat_fov({"type": "audience", "fov": 111.4}) == 110.0
+    wide = {"type": "audience", "fov": 160, "projection_preset": "megaview"}
+    assert _effective_flat_fov(wide) == 160
+    assert "output=sg" in _export_source_filter({"projection": "equirect"}, wide)
+    assert "output=sg" not in _export_source_filter({"projection": "equirect"}, {"type": "audience", "fov": 260})
 
 
 def test_automatic_hold_yaw_travel_is_capped_to_a_few_degrees():

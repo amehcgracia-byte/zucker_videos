@@ -48,7 +48,18 @@ def test_automatic_plan_restores_zero_weight_performers_and_opens_on_singer():
     assert segments[0]['editorial_subject'] == 'singer'
     subjects = [segment['editorial_subject'] for segment in segments]
     for index,subject in enumerate(subjects): assert subject not in subjects[max(0,index-4):index]
-    assert len({segment['spherical_shot'].get('movement') for segment in segments}) == 8
+    # 350083f: only a stable subset of generated shots animates. Every
+    # enabled view must have a recognized motion; disabled shots stay still.
+    from core.spherical_motion import MOVEMENTS
+    from core.stages.edit import _default_shot_motion_enabled, _source_id
+    assert any(s['motion_enabled'] for s in segments)
+    assert any(not s['motion_enabled'] for s in segments)
+    for index, segment in enumerate(segments):
+        shot = segment['spherical_shot']
+        expected = _default_shot_motion_enabled(segment['variation_seed'], index, _source_id(source))
+        assert segment['motion_enabled'] == expected == shot['runtime_motion_enabled']
+        if expected: assert shot['movement'] in MOVEMENTS
+        else: assert shot.get('movement') is None and shot['hold_motion_rate_deg_per_sec'] == 0
 
 
 def test_review_uses_original_source_profile_instead_of_proxy_fallback(tmp_path):

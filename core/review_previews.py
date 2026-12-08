@@ -65,21 +65,25 @@ def _flat_full_shot_window(project, segment):
     return None
 
 
-def _flat_stage_preview_speed(project: Project, segment: dict[str, Any]) -> float:
-    """Keep the flat Stage review at the same source speed as the export.
-
-    Other review layouts retain their old rendering contract until separately
-    certified. The master excerpt is still measured on the authored timeline.
-    """
-    if (project.data.get("settings", {}).get("wizard", {}).get("platform") != "youtube"
-            or segment.get("review_canvas") == "reel"
-            or segment.get("spherical_shot")
-            or segment.get("projection") not in (None, "", "flat")):
-        return 1.0
+def _review_playback_speed(segment: dict[str, Any]) -> float:
+    """Use the export's validated source speed, without retiming the master."""
     speed = float(segment.get("playback_speed", 1.0))
     if not 0.5 <= speed <= 2.0:
         raise ValueError("Invalid shot playback speed")
     return speed
+
+
+def _retimed_preview_fps(segment):
+    if _review_playback_speed(segment) != 1.0 and (segment.get("spherical_shot") or segment.get("review_canvas") == "reel"):
+        from core.stages.export import TARGET_EXPORT_FPS
+        return int(TARGET_EXPORT_FPS)
+    return PREVIEW_FPS
+
+
+def _retimed_frame_limit(segment):
+    if _review_playback_speed(segment) == 1.0:
+        return []
+    return ["-frames:v", str(max(1, round(preview_duration(segment)*_retimed_preview_fps(segment))))]
 
 
 def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
@@ -98,9 +102,13 @@ def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
         "video_light": segment.get("video_light"), "light_settings": project.data.get("settings", {}).get("edit", {}).get("video_light"),
         "shot": segment.get("spherical_shot") or {}, "motion": segment.get("motion") or {}, "flat_framing":segment.get("flat_framing"),
     }, sort_keys=True, default=str)
-    speed = _flat_stage_preview_speed(project, segment)
+    speed = _review_playback_speed(segment)
     if speed != 1.0:
-        identity += f":flat-stage-retime-v1:{speed:.6f}"
+        flat_stage = (project.data.get("settings", {}).get("wizard", {}).get("platform") == "youtube"
+                      and segment.get("review_canvas") != "reel"
+                      and not segment.get("spherical_shot")
+                      and segment.get("projection") in (None, "", "flat"))
+        identity += f":{'flat-stage-retime-v1' if flat_stage else 'review-retime-v2'}:{speed:.6f}"
     if segment.get('flat_framing') and segment.get('review_canvas')=='reel':
         identity += ':reel-flat-crop-v2'
     # Preserve legacy cache keys for unchanged shots. Explicitly stationary
@@ -205,7 +213,7 @@ def _reel_graph(project, segment, color, *, source_filter=None):
                           ('1080:1920','270:480'),('1080x1920','270x480'),
                           ('1920:1080','480:270'),('1920x1080','480x270'),('w=1920:h=1080','w=480:h=270')]:
         graph=graph.replace(before,after)
-    return graph[:-3]+f'[review_full];[review_full]fps={PREVIEW_FPS}[v]'
+    return graph[:-3]+f'[review_full];[review_full]fps={_retimed_preview_fps(segment)}[v]'
 
 
 def _render_reel(project, segment, output, ffmpeg):
@@ -218,11 +226,15 @@ def _render_reel(project, segment, output, ffmpeg):
         source, _ = _existing_sphere_source(project, segment)
         source_filter=export._export_source_filter({'projection':segment.get('projection') or 'equirect'}, segment['spherical_shot'])
     from core.video_light import resolved_reel_profile
+    speed=_review_playback_speed(segment)
+    if speed != 1.0:
+        retime=f"setpts=(PTS-STARTPTS)/{speed:.6f}"
+        source_filter=f"{retime},{source_filter}" if source_filter else retime
     graph=_reel_graph(project,segment,resolved_reel_profile(project,segment),source_filter=source_filter)
     duration=preview_duration(segment)
     command=[ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-y',
-             '-ss',str(segment.get('clip_start_sec') or 0),'-t',str(duration),'-i',source,
-             '-filter_complex',graph,'-map','[v]',*_ENCODE,str(output)]
+             '-ss',str(segment.get('clip_start_sec') or 0),'-t',str(duration*speed),'-i',source,
+             '-filter_complex',graph,'-map','[v]',*_ENCODE,*_retimed_frame_limit(segment),str(output)]
     subprocess.run(command,check=True,capture_output=True,timeout=120)
 
 
@@ -233,13 +245,13 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
     color = stage_review_profile(project, segment)
     source = _source_for(segment)
     duration = preview_duration(segment)
-    speed = _flat_stage_preview_speed(project, segment)
+    speed = _review_playback_speed(segment)
     exact = None
     registered = _flat_full_shot_window(project, segment)
     if registered is not None:
         candidate, probe = registered
         exact = export._flat_cfr30_seek_arguments(source, candidate, probe)
-    fps = PREVIEW_FPS
+    fps = _retimed_preview_fps(segment)
     if exact is not None:
         duration = float(candidate["duration_sec"])
         fps = int(export.TARGET_EXPORT_FPS)
@@ -250,7 +262,9 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
         if sphere != source:
             render_segment["projection"] = "equirect"
         video_filter = _thumbnail_filter(render_segment, color).replace("w=360:h=202", f"w={PREVIEW_WIDTH}:h={PREVIEW_HEIGHT}")
-        video_filter = f"{video_filter},fps={PREVIEW_FPS}"
+        video_filter = f"{video_filter},fps={fps}"
+        if speed != 1.0:
+            video_filter = f"setpts=(PTS-STARTPTS)/{speed:.6f},fps={int(export.TARGET_EXPORT_FPS)},{video_filter}"
         source = sphere
     else:
         # Fixed cameras: the export's base framing and its exact zoom/pan.
@@ -271,7 +285,7 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                "-ss", seek, "-t", length,
                "-i", source, "-vf", video_filter, *_ENCODE,
-               *(["-frames:v", str(candidate["frame_count"])] if exact is not None else []), str(output)]
+               *(["-frames:v", str(candidate["frame_count"])] if exact is not None else _retimed_frame_limit(segment)), str(output)]
     subprocess.run(command, check=True, capture_output=True, timeout=120)
     return duration if exact is not None else None
 
@@ -284,7 +298,8 @@ def _render_sphere_motion(project: Project, segment: dict[str, Any], output: Pat
     if not size:
         raise RuntimeError(f"Could not read the 360 source {source}")
     duration = preview_duration(segment)
-    frames = max(1, int(round(duration * PREVIEW_FPS)))
+    fps = _retimed_preview_fps(segment)
+    frames = max(1, int(round(duration * fps)))
     # Same pose sampler choice as the export renderer.
     sampler = ((lambda seconds: _v360_motion_at(shot, duration, seconds))
                if (shot.get("type") in {"recorded_move", "planet"} and shot.get("movement") != "planet_to_stage")
@@ -295,14 +310,14 @@ def _render_sphere_motion(project: Project, segment: dict[str, Any], output: Pat
              else stage_review_profile(project, segment))
     reel_graph = _reel_graph(project, segment, color) if segment.get("review_canvas") == "reel" else None
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
-               "-s", f"{PREVIEW_WIDTH}x{PREVIEW_HEIGHT}", "-r", str(PREVIEW_FPS), "-i", "pipe:0", *(["-filter_complex", reel_graph, "-map", "[v]"] if reel_graph else ["-vf", _color_filter(color)] if color else []), *_ENCODE, str(output)]
+               "-s", f"{PREVIEW_WIDTH}x{PREVIEW_HEIGHT}", "-r", str(fps), "-i", "pipe:0", *(["-filter_complex", reel_graph, "-map", "[v]"] if reel_graph else ["-vf", _color_filter(color)] if color else []), *_ENCODE, *_retimed_frame_limit(segment), str(output)]
     # Decode at most PREVIEW_SPHERE_WIDTH wide: plenty for a 480 px view of a
     # narrow lens, and far cheaper to convert than the 4K/6K sphere.
     width = min(size[0], PREVIEW_SPHERE_WIDTH)
     decode = (width, max(2, round(size[1] * width / size[0] / 2) * 2)) if width < size[0] else None
     run_reprojected_command(command, source, size, float(segment.get("clip_start_sec") or 0.0), frames, shot,
-                            pose_sampler=sampler, output_size=(PREVIEW_WIDTH, PREVIEW_HEIGHT), fps=PREVIEW_FPS,
-                            decode_size=decode)
+                            pose_sampler=sampler, output_size=(PREVIEW_WIDTH, PREVIEW_HEIGHT), fps=fps,
+                            decode_size=decode, playback_speed=_review_playback_speed(segment))
 
 
 def render_preview(project: Project, index: int, segment: dict[str, Any]) -> Path:

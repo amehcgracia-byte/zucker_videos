@@ -36,12 +36,7 @@ def test_retime_preview_matches_sampled_export_and_master(frame_source, tmp_path
     assert abs(float(a["duration"])-1.0)<=1/30
     assert hashlib.sha256(source.read_bytes()).hexdigest()==source_hash
 
-def test_other_layouts_are_not_claimed_by_flat_stage_retime(frame_source):
-    source,p=frame_source
-    p.data["settings"]["wizard"]={"platform":"youtube"}
-    shot={"source_path":str(source),"playback_speed":2.0}
-    assert review_previews._flat_stage_preview_speed(p,shot)==2.0
-    for changes in ({"projection":"equirect"},{"spherical_shot":{"type":"static"}},{"review_canvas":"reel"}):
-        assert review_previews._flat_stage_preview_speed(p,{**shot,**changes})==1.0
-    p.data["settings"]["wizard"]["platform"]="reel"
-    assert review_previews._flat_stage_preview_speed(p,shot)==1.0
+@pytest.mark.parametrize("speed", [0.0, 0.49, 2.01, float("nan"), float("inf")])
+def test_review_rejects_invalid_speed(speed):
+    with pytest.raises(ValueError):
+        review_previews._review_playback_speed({"playback_speed":speed})
