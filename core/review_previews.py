@@ -65,6 +65,21 @@ def _flat_full_shot_window(project, segment):
     return None
 
 
+def _flat_vfr_preview(project, segment):
+    if (project.data.get("settings", {}).get("wizard", {}).get("platform") != "youtube"
+            or segment.get("review_canvas") == "reel" or segment.get("spherical_shot")
+            or segment.get("projection") not in (None, "", "flat")):
+        return False
+    from core.shot_review import _source_for
+    source = _source_for(segment)
+    for record in project.data.get("inputs", {}).get("videos", []):
+        for item in (record, record.get("normalized") or {}):
+            if str(item.get("path")) == source:
+                probe = item.get("probe") or {}
+                return probe.get("cfr") is False and probe.get("projection") in (None, "", "flat")
+    return False
+
+
 def _review_playback_speed(segment: dict[str, Any]) -> float:
     """Use the export's validated source speed, without retiming the master."""
     speed = float(segment.get("playback_speed", 1.0))
@@ -109,6 +124,8 @@ def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
                       and not segment.get("spherical_shot")
                       and segment.get("projection") in (None, "", "flat"))
         identity += f":{'flat-stage-retime-v1' if flat_stage else 'review-retime-v2'}:{speed:.6f}"
+    if _flat_vfr_preview(project, segment):
+        identity += ":flat-vfr-cadence-v1"
     if segment.get('flat_framing') and segment.get('review_canvas')=='reel':
         identity += ':reel-flat-crop-v2'
     # Preserve legacy cache keys for unchanged shots. Explicitly stationary
@@ -252,6 +269,7 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
         candidate, probe = registered
         exact = export._flat_cfr30_seek_arguments(source, candidate, probe)
     fps = _retimed_preview_fps(segment)
+    vfr = _flat_vfr_preview(project, segment)
     if exact is not None:
         duration = float(candidate["duration_sec"])
         fps = int(export.TARGET_EXPORT_FPS)
@@ -274,8 +292,9 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
             base = base.replace("1920:1080", "3840:2160")
         from core.flat_framing import filtergraph
         steps = [f"setpts=(PTS-STARTPTS)/{speed:.6f}" if speed != 1.0 else None,
-                 export._color_filter(color) if color else None, filtergraph(segment["flat_framing"]) if segment.get("flat_framing") else None, base, f"fps={int(export.TARGET_EXPORT_FPS)}", motion,
-                 f"scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}", f"fps={fps}"]
+                 export._color_filter(color) if color else None, filtergraph(segment["flat_framing"]) if segment.get("flat_framing") else None, base, export._exact_cadence_filter(max(1, round(duration * export.TARGET_EXPORT_FPS))) if vfr else f"fps={int(export.TARGET_EXPORT_FPS)}", motion,
+                 f"scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}",
+                 (r"select=not(mod(n\,2)),setpts=N/(15*TB)" if vfr else f"fps={fps}")]
         video_filter = ",".join(step for step in steps if step)
         # Preserve the export movement, at preview geometry rather than 4K.
         video_filter = (video_filter.replace("3840:2160", "960:540")
@@ -285,6 +304,7 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                "-ss", seek, "-t", length,
                "-i", source, "-vf", video_filter, *_ENCODE,
+               *(["-r", str(fps), "-fps_mode", "cfr"] if vfr else []),
                *(["-frames:v", str(candidate["frame_count"])] if exact is not None else _retimed_frame_limit(segment)), str(output)]
     subprocess.run(command, check=True, capture_output=True, timeout=120)
     return duration if exact is not None else None
