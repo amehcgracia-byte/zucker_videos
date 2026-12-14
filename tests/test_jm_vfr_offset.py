@@ -7,8 +7,9 @@ from core.media_validation import validate_camera_video_metadata
 from core.project import file_record
 from core.stages import export
 
+@pytest.mark.parametrize("speed", [0.5, 1.0, 2.0])
 @pytest.mark.parametrize("start", [0.6, 1.1])
-def test_vfr_nonzero_pts_preview_export(frame_source, tmp_path, start):
+def test_vfr_nonzero_pts_preview_export(frame_source, tmp_path, start, speed):
     source, project=frame_source
     original=tmp_path/"vfr-offset.mp4"
     subprocess.run([FFMPEG,"-v","error","-nostdin","-i",str(source),"-vf","select='not(mod(n,5))+eq(mod(n,5),2)+eq(mod(n,5),3)'","-fps_mode","vfr","-c:v","libx264","-qp","0","-threads","1","-output_ts_offset","1.25",str(original)],check=True,timeout=60)
@@ -25,13 +26,13 @@ def test_vfr_nonzero_pts_preview_export(frame_source, tmp_path, start):
         f.setnchannels(1);f.setsampwidth(2);f.setframerate(8000);f.writeframes(b"\x01\x00"*32000)
     project.data["inputs"]["master"]={"path":str(master)}
     original_sha=hashlib.sha256(original.read_bytes()).hexdigest()
-    shot=export._frame_normalized_segments([{"source_path":str(original),"clip_path":str(original),"clip_start_sec":start,"master_start_sec":.25,"duration_sec":1.0,"playback_speed":1.0}])[0]
+    shot=export._frame_normalized_segments([{"source_path":str(original),"clip_path":str(original),"clip_start_sec":start,"master_start_sec":.25,"duration_sec":1.0,"playback_speed":speed}])[0]
     shot["review_full_shot"]=True
     preview=review_previews.render_preview(project,0,shot)
     target=tmp_path/"export.mp4"
     assert export._render_segment(project,shot,"",target,"youtube",2_000_000,{}, {},force_cpu=True)=="original"
     p,e=decoded_indices(preview),decoded_indices(target)
-    print("VFR",start,"PTS0",pts[0],"intervals",intervals,"preview",p,"export",e)
+    print("VFR",start,"speed",speed,"PTS0",pts[0],"intervals",intervals,"preview",p,"export",e)
     assert len(e)==30 and len(p)==15
     assert p==e[::2],(p,e[::2])
     assert hashlib.sha256(original.read_bytes()).hexdigest()==original_sha
