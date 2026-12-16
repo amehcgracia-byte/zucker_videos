@@ -1609,6 +1609,9 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
     @app.post("/api/v1/wizard/start")
     def api_wizard_start() -> Response:
         body = _json_body()
+        page_id = body.get("page_id")
+        if page_id is not None and (not isinstance(page_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", page_id)):
+            return error_response("bad_request", "Invalid page identity", 400)
         requested_id = str(body.get("project_id") or "")
         if requested_id and (state.project is None or not same_project_path(requested_id, str(state.project.folder))):
             return error_response("project_mismatch", "The selected project is no longer open", 409)
@@ -1661,6 +1664,8 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
             except RuntimeError as exc:
                 return error_response("wizard_busy", str(exc), 409)
             state.composition.reset()
+            if page_id:
+                state.wizard.claim_page(page_id)
             return jsonify(serialize_wizard_job(job)), 202
         if body.get("platform") == "medley":
             try:
@@ -1674,6 +1679,8 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
                     return error_response("bad_request", "Medley videos must be in this project's inputs", 400)
                 job = state.wizard.start_medley(state.project, entries, float(body.get("medley_duration_sec", 180)), float(body.get("medley_gap_sec", .5)), float(body.get("medley_fade_sec", .5)))
                 state.composition.reset()
+                if page_id:
+                    state.wizard.claim_page(page_id)
                 return jsonify(serialize_wizard_job(job)), 202
             except (ValueError, TypeError, RuntimeError) as exc:
                 return error_response("bad_request", str(exc), 400)
@@ -1767,6 +1774,8 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
                 _apply_run_options(state.project, body)
                 state.project.save()
                 job = state.wizard.start(**options)
+                if page_id:
+                    state.wizard.claim_page(page_id)
                 return jsonify(serialize_wizard_job(job)), 202
             if state.project is not None and state.wizard._prepared_project is None:
                 if _project_matches_inputs(state.project, master, songs, videos) and _project_can_skip_prepare(state.project, platform):
@@ -1774,11 +1783,15 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
                     state.project.save()
                     state.wizard.adopt_prepared_project(state.project)
                     job = state.wizard.start(**options)
+                    if page_id:
+                        state.wizard.claim_page(page_id)
                     return jsonify(serialize_wizard_job(job)), 202
                 else:
                     _apply_run_options(state.project, body)
                     state.project.save()
                     job = state.wizard.start_existing(state.project, **options)
+                    if page_id:
+                        state.wizard.claim_page(page_id)
                     return jsonify(serialize_wizard_job(job)), 202
             matching_project = state.project if _can_reuse_prepared_project(state.project, master, songs, videos) else find_project_by_inputs(master, songs, videos)
             if matching_project and _project_can_skip_prepare(matching_project, platform):
@@ -1792,6 +1805,8 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
                 _apply_run_options(seed_project, body)
                 seed_project.save()
             job = state.wizard.start(**options)
+            if page_id:
+                state.wizard.claim_page(page_id)
             return jsonify(serialize_wizard_job(job)), 202
         except RuntimeError as exc:
             return error_response("wizard_busy", str(exc), 409)
