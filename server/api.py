@@ -5725,6 +5725,9 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
     @app.post("/api/v1/wizard/prepare")
     def api_wizard_prepare() -> Response:
         body = _json_body()
+        page_id = body.get("page_id")
+        if page_id is not None and (not isinstance(page_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", page_id)):
+            return error_response("bad_request", "Invalid page identity", 400)
         name = str(body.get("name") or "").strip()
         platform = str(body.get("platform") or "youtube").strip().lower()
         master = str(body.get("master") or "").strip()
@@ -5743,18 +5746,33 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
             composition_status = state.composition.status(state.project) or {}
             if composition_status.get("status") in {"running", "cancelling"}:
                 return error_response("wizard_busy", "A previous final render is still stopping; wait until it finishes before starting a new project.", 409)
-            if not state.wizard.reset():
-                return error_response("wizard_busy", "The previous wizard job is still cancelling; wait until it stops before starting a new project.", 409)
-            state.composition.reset()
             requested_id = str(body.get("project_id") or "")
-            if requested_id:
-                if state.project is None or not same_project_path(requested_id, str(state.project.folder)):
-                    return error_response("project_mismatch", "The selected project is no longer open", 409)
-                job = state.wizard.prepare_existing(state.project, platform=platform)
-            else:
-                state.project = None
-                job = state.wizard.prepare(name=name or "Jam", master_path=master, songs_path=songs, video_paths=videos, platform=platform)
-            return jsonify(serialize_wizard_job(job)), 202
+            if requested_id and (state.project is None or not same_project_path(requested_id, str(state.project.folder))):
+                return error_response("project_mismatch", "The selected project is no longer open", 409)
+            # Serialize admission, including the first thread start. A repeated
+            # Continue request must observe that job instead of cancelling it.
+            with state.wizard._lock:
+                current = state.wizard.status()
+                if current.get("status") in {"running", "cancelling"}:
+                    if (current.get("status") == "running" and requested_id
+                            and same_project_path(current.get("project_id") or current.get("project_path") or "", requested_id)
+                            and _project_matches_inputs(state.project, master, songs, videos)
+                            and (state.project.data.get("settings", {}).get("wizard", {}).get("platform") or "youtube") == platform):
+                        if page_id:
+                            state.wizard.claim_page(page_id)
+                        return jsonify(current), 202
+                    return error_response("wizard_busy", "A job is still active. Cancel it and wait for it to stop before starting another.", 409)
+                if not state.wizard.reset():
+                    return error_response("wizard_busy", "The previous wizard job is still cancelling; wait until it stops before starting a new project.", 409)
+                state.composition.reset()
+                if requested_id:
+                    job = state.wizard.prepare_existing(state.project, platform=platform)
+                else:
+                    state.project = None
+                    job = state.wizard.prepare(name=name or "Jam", master_path=master, songs_path=songs, video_paths=videos, platform=platform)
+                if page_id:
+                    state.wizard.claim_page(page_id)
+                return jsonify(serialize_wizard_job(job)), 202
         except RuntimeError as exc:
             return error_response("wizard_busy", str(exc), 409)
         except OSError as exc:
@@ -5880,8 +5898,21 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
             )
         return jsonify({"ok": True})
 
+    @app.post("/api/v1/wizard/heartbeat")
+    def api_wizard_heartbeat() -> Response:
+        body = _json_body()
+        if not state.wizard.heartbeat_page(str(body.get("page_id") or ""), str(body.get("project_id") or "")):
+            return error_response("job_mismatch", "This page does not own the current job", 409)
+        return jsonify(ok=True)
+
     @app.post("/api/v1/wizard/cancel")
     def api_wizard_cancel() -> Response:
+        body = _json_body()
+        requested_id = str(body.get("project_id") or "")
+        if requested_id and (state.project is None or not same_project_path(requested_id, str(state.project.folder))):
+            return error_response("project_mismatch", "The selected project is no longer open", 409)
+        if body.get("page_id") and not state.wizard.heartbeat_page(str(body["page_id"]), requested_id):
+            return error_response("job_mismatch", "This page does not own the current job", 409)
         review_previews.PREFETCH.stop()
         if state.composition.cancel():
             return jsonify({"ok": True, "status": "cancelling"})

@@ -67,6 +67,8 @@ class WizardJob:
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     cancel_requested_at: float | None = None
     background_ingest: bool = False
+    page_id: str | None = field(default=None, repr=False)
+    page_deadline: float | None = field(default=None, repr=False)
 
 
 def serialize_wizard_job(job: WizardJob) -> dict[str, Any]:
@@ -74,6 +76,8 @@ def serialize_wizard_job(job: WizardJob) -> dict[str, Any]:
     snapshot = dict(job.__dict__)
     snapshot["tasks"] = [dict(task) for task in dict(job.tasks).values()]
     snapshot.pop("cancel_event", None)
+    snapshot.pop("page_id", None)
+    snapshot.pop("page_deadline", None)
     snapshot["project_lock"] = bool(job.project_lock)
     snapshot["cancel_requested"] = bool(job.cancel_requested_at)
     return snapshot
@@ -132,6 +136,41 @@ class WizardRunner:
     _thread: threading.Thread | None = None
     _prepared_project: Project | None = None
     _finish_requested: bool = False
+
+    def claim_page(self, page_id: str) -> None:
+        """Expire preparation if its browser disappears, even without pagehide."""
+        if not re.fullmatch(r"[a-f0-9-]{36}", page_id):
+            raise ValueError("Invalid page identity")
+        with self._lock:
+            job = self._job
+            if not job or job.status != "running":
+                return
+            if job.page_id and job.page_id != page_id:
+                raise RuntimeError("This job belongs to another page")
+            watching = job.page_deadline is not None
+            job.page_id = page_id
+            job.page_deadline = time.monotonic() + 120
+            if watching:
+                return
+        def watch():
+            while not job.cancel_event.wait(1):
+                with self._lock:
+                    if self._job is not job or job.status in {"done", "failed", "cancelled"}:
+                        return
+                    if time.monotonic() >= job.page_deadline:
+                        if job.status == "running":
+                            self.cancel()
+                        return
+        threading.Thread(target=watch, name="wizard-page-lease", daemon=True).start()
+
+    def heartbeat_page(self, page_id: str, project_path: str) -> bool:
+        with self._lock:
+            job = self._job
+            if (not job or not job.page_id or job.page_id != page_id
+                    or not same_project_path(job.project_path, project_path)):
+                return False
+            job.page_deadline = time.monotonic() + 120
+            return True
 
     def cancel(self) -> bool:
         """Request cancellation for the current job without losing the signal.
@@ -1517,8 +1556,9 @@ class WizardRunner:
         try:
             outputs = stage.run(project, progress)
             if stage.name == "sync":
-                from server.camera_sync import recover_project_cameras
-                recover_project_cameras(project, progress)
+                from server.camera_sync import cancellation_checks, recover_project_cameras
+                with cancellation_checks(lambda: progress(94, job.detail or "Checking camera timing…")):
+                    recover_project_cameras(project, progress)
         except BaseException as exc:
             stage_state["elapsed_seconds"] = round(time.perf_counter() - stage_started, 3)
             stage_state.update({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})

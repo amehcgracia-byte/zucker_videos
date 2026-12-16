@@ -4,6 +4,9 @@ from __future__ import annotations
 import datetime
 import subprocess
 import re
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
 
@@ -16,6 +19,50 @@ from core.stages.base import stable_fingerprint
 
 SAMPLE_RATE = 2.0
 VERSION = 1
+_CHECK_CANCEL = ContextVar("camera_sync_cancel_check", default=lambda: None)
+
+
+@contextmanager
+def cancellation_checks(check):
+    token = _CHECK_CANCEL.set(check)
+    try:
+        check()
+        yield
+        check()
+    finally:
+        _CHECK_CANCEL.reset(token)
+
+
+def _run_media(command, *, timeout):
+    """Drain both pipes while allowing the owning wizard to stop FFmpeg."""
+    check = _CHECK_CANCEL.get()
+    check()
+    started = time.monotonic()
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            while True:
+                check()
+                remaining = timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(.25, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            check()
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, command, stdout, stderr)
+            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        except BaseException:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+            raise
 
 
 def recording_time(record):
@@ -74,8 +121,7 @@ def lighting_profile(record, cache_root):
                "-skip_frame", "nokey", "-i", str(path), "-t", "10800", "-an",
                "-vf", "fps=2,scale=24:14", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
     duration = float((ffprobe(str(path)).get("format") or {}).get("duration") or 0)
-    result = subprocess.run(command, capture_output=True,
-                            timeout=min(1800, max(120, duration * 2)), check=True)
+    result = _run_media(command, timeout=min(1800, max(120, duration * 2)))
     values = np.frombuffer(result.stdout, dtype=np.uint8)
     if values.size % (24 * 14 * 3):
         raise ValueError("Incomplete visual synchronization sample")
@@ -149,11 +195,11 @@ def _refine_match(record, reference_record, coarse):
             return None
         profiles = []
         for source, start, duration in ((record, clip_start, 10), (reference_record, reference_start, 13)):
-            result = subprocess.run(
+            result = _run_media(
                 [tool_status()["ffmpeg_path"], "-v", "error", "-nostdin", "-threads", "1",
                  "-ss", str(start), "-i", record_media_path(source), "-t", str(duration),
                  "-an", "-vf", "fps=25,scale=24:14", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
-                capture_output=True, timeout=90, check=True)
+                timeout=90)
             frames = np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, 336, 3)
             rgb = frames.astype(float).mean(axis=1) / 255
             profiles.append(np.column_stack([
