@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import datetime
 import subprocess
+import re
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +32,28 @@ def recording_time(record):
                     return parsed.timestamp()
             except (ValueError, TypeError):
                 pass
+    return None
+
+
+def recording_timecode(record):
+    metadata = ffprobe(record_media_path(record))
+    streams = metadata.get("streams", [])
+    video = next((stream for stream in streams if stream.get("codec_type") == "video"), {})
+    try:
+        fps = float(Fraction(video.get("avg_frame_rate") or video.get("r_frame_rate") or "0"))
+    except (ValueError, ZeroDivisionError):
+        return None
+    tags = [metadata.get("format", {}).get("tags", {})]
+    tags.extend(stream.get("tags", {}) for stream in streams)
+    for item in tags:
+        # Drop-frame clocks require their exact camera convention. Leave
+        # them unverified instead of treating semicolon timecode as 30 fps.
+        match = re.fullmatch(r"(\d{2}):(\d{2}):(\d{2}):(\d{2})", str(item.get("timecode") or ""))
+        if match is None or fps <= 0:
+            continue
+        hour, minute, second, frame = map(int, match.groups())
+        if hour < 24 and minute < 60 and second < 60 and frame < round(fps):
+            return hour * 3600 + minute * 60 + second + frame / fps
     return None
 
 
@@ -155,19 +179,30 @@ def recover_camera_sync(record, clips, records, cache_root):
     by_path = {item["path"]: item for item in records}
     candidate = None
     clock = recording_time(record)
+    timecode = recording_timecode(record)
     for clip in references:
         reference_record = by_path.get(clip.get("source_path"))
         if reference_record is None:
             continue
         reference_clock = recording_time(reference_record)
-        expected = clock - reference_clock if clock is not None and reference_clock is not None else None
-        if expected is not None and abs(expected) > 10800:
-            expected = None
+        reference_timecode = recording_timecode(reference_record)
+        proposals = []
+        if timecode is not None and reference_timecode is not None:
+            delta = (timecode - reference_timecode + 43200) % 86400 - 43200
+            if abs(delta) <= 10800:
+                proposals.append(("timecode_visual_verified", delta))
+        if clock is not None and reference_clock is not None and abs(clock - reference_clock) <= 10800:
+            proposals.append(("recording_clock_visual_verified", clock - reference_clock))
         if candidate is None:
             candidate = lighting_profile(record, cache_root)
         reference = lighting_profile(reference_record, cache_root)
-        match = match_profiles(candidate, reference, expected) if expected is not None else None
-        method = "recording_clock_visual_verified" if match else "visual_lighting"
+        match = None
+        method = "visual_lighting"
+        for proposal_method, expected in proposals:
+            match = match_profiles(candidate, reference, expected)
+            if match:
+                method = proposal_method
+                break
         if match is None:
             match = match_profiles(candidate, reference)
         if match:

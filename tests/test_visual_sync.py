@@ -87,3 +87,13 @@ def test_recovery_persists_verified_timing_and_keeps_unmatched_camera(tmp_path, 
     saved = json.loads(artifact.read_text())["clips"]["silent"]
     assert saved["offset_sec"] == 12.25 and saved["source_audio_missing"] is True
     assert saved["no_audio"] is False and saved["low_confidence"] is False
+
+
+def test_camera_timecode_uses_video_frame_rate_and_rejects_unsupported_clock(monkeypatch):
+    from server.camera_sync import recording_timecode
+    metadata = {"streams": [{"codec_type": "video", "avg_frame_rate": "25/1",
+                              "tags": {"timecode": "09:22:29:24"}}]}
+    monkeypatch.setattr("server.camera_sync.ffprobe", lambda _: metadata)
+    assert recording_timecode({"path": "camera.mp4"}) == 9 * 3600 + 22 * 60 + 29 + 24 / 25
+    metadata["streams"][0]["tags"]["timecode"] = "09:22:29;24"
+    assert recording_timecode({"path": "camera.mp4"}) is None
