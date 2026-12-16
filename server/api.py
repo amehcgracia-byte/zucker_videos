@@ -6277,9 +6277,6 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
         edit['camera_types'] = types
         edit['camera_roles'] = {path: 'fixed_rear' if kind == 'fixed' else 'handheld'
                                 for path, kind in types.items() if kind != '360'}
-        for path, kind in types.items():
-            if kind in ('fixed', 'moving'):
-                sources[path]['camera_role'] = edit['camera_roles'][path]
         if changed_projection:
             from core.camera_types import apply
             for record in sources.values():
