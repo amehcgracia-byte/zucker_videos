@@ -1,0 +1,277 @@
+"""Verify camera timing from shared lighting changes when audio cannot sync."""
+from __future__ import annotations
+
+import datetime
+import subprocess
+from pathlib import Path
+
+import numpy as np
+from scipy.signal import correlate
+
+from core.ffmpeg import ffprobe, tool_status
+from core.media_validation import record_media_path
+from core.stages.base import stable_fingerprint
+
+SAMPLE_RATE = 2.0
+VERSION = 1
+
+
+def recording_time(record):
+    """Read the recording clock, never filesystem copy/modification times."""
+    metadata = ffprobe(record_media_path(record))
+    tags = [metadata.get("format", {}).get("tags", {})]
+    tags.extend(stream.get("tags", {}) for stream in metadata.get("streams", []))
+    for item in tags:
+        value = item.get("creation_time")
+        if value:
+            try:
+                parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if parsed.tzinfo is not None:
+                    return parsed.timestamp()
+            except (ValueError, TypeError):
+                pass
+    return None
+
+
+def lighting_profile(record, cache_root):
+    path = Path(record_media_path(record))
+    stamp = path.stat()
+    key = stable_fingerprint({"path": str(path), "size": stamp.st_size,
+                              "mtime": stamp.st_mtime_ns, "version": VERSION})
+    cache = Path(cache_root) / "visual-sync" / (key + ".npy")
+    if cache.is_file():
+        return np.load(cache, allow_pickle=False)
+    executable = tool_status().get("ffmpeg_path")
+    if not executable:
+        raise RuntimeError("FFmpeg is required for visual synchronization")
+    # Decode keyframes only. Shared illumination survives different viewpoints;
+    # a verified match still requires three distinct temporal landmarks.
+    command = [str(executable), "-v", "error", "-nostdin", "-threads", "1",
+               "-skip_frame", "nokey", "-i", str(path), "-t", "10800", "-an",
+               "-vf", "fps=2,scale=24:14", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+    duration = float((ffprobe(str(path)).get("format") or {}).get("duration") or 0)
+    result = subprocess.run(command, capture_output=True,
+                            timeout=min(1800, max(120, duration * 2)), check=True)
+    values = np.frombuffer(result.stdout, dtype=np.uint8)
+    if values.size % (24 * 14 * 3):
+        raise ValueError("Incomplete visual synchronization sample")
+    frames = values.reshape(-1, 24 * 14, 3).astype(np.float32) / 255
+    rgb = np.mean(frames, axis=1)
+    light = np.mean(rgb, axis=1, keepdims=True)
+    profile = np.concatenate([rgb / np.maximum(rgb.sum(axis=1, keepdims=True), .03),
+                              np.log(np.maximum(light, .01))], axis=1)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cache.with_suffix(".tmp")
+    with temporary.open("wb") as stream:
+        np.save(stream, profile, allow_pickle=False)
+    temporary.replace(cache)
+    return profile
+
+
+def match_profiles(candidate, reference, expected_offset=None, sample_rate=SAMPLE_RATE):
+    """Require unique, agreeing matches in the first/middle/last clip regions."""
+    candidate = np.asarray(candidate, dtype=float)
+    reference = np.asarray(reference, dtype=float)
+    if (candidate.ndim != 2 or reference.ndim != 2
+            or candidate.shape[1] != reference.shape[1]
+            or not np.isfinite(candidate).all() or not np.isfinite(reference).all()):
+        return None
+    window = min(120, len(candidate) // 4)
+    if window < 20 or len(reference) < window:
+        return None
+    landmarks = []
+    for fraction in (.1, .5, .9):
+        start = round((len(candidate) - window) * fraction)
+        fragment = candidate[start:start + window]
+        scores = []
+        for column in range(candidate.shape[1]):
+            target = fragment[:, column] - fragment[:, column].mean()
+            energy = np.dot(target, target)
+            if np.std(fragment[:, column]) < .008:
+                continue
+            signal = reference[:, column]
+            sums = np.r_[0., np.cumsum(signal)]
+            squares = np.r_[0., np.cumsum(signal * signal)]
+            variance = squares[window:] - squares[:-window] - (sums[window:] - sums[:-window])**2 / window
+            numerator = correlate(signal, target, mode="valid", method="fft")
+            scores.append(numerator / np.sqrt(np.maximum(variance * energy, 1e-12)))
+        if len(scores) < 2:
+            return None
+        score = np.mean(scores, axis=0)
+        offsets = (np.arange(len(score)) - start) / sample_rate
+        if expected_offset is not None:
+            score[np.abs(offsets - expected_offset) > 2] = -1
+        peak = int(np.argmax(score))
+        alternatives = score[np.abs(offsets - offsets[peak]) > max(1., window / sample_rate / 4)]
+        margin = float(score[peak] - np.max(alternatives)) if alternatives.size else 0.
+        if score[peak] < .65 or margin < .08:
+            return None
+        landmarks.append({"clip_sec": start / sample_rate,
+                          "offset_sec": float(offsets[peak]),
+                          "correlation": float(score[peak]), "margin": margin})
+    offsets = [item["offset_sec"] for item in landmarks]
+    if max(offsets) - min(offsets) > max(.08, 1 / sample_rate):
+        return None
+    return {"offset_sec": float(np.median(offsets)), "landmarks": landmarks,
+            "precision_sec": 1 / sample_rate}
+
+
+def _refine_match(record, reference_record, coarse):
+    corrections = []
+    for landmark in coarse["landmarks"]:
+        clip_start = max(0., landmark["clip_sec"] + 10)
+        reference_start = clip_start + coarse["offset_sec"] - 1.5
+        if reference_start < 0:
+            return None
+        profiles = []
+        for source, start, duration in ((record, clip_start, 10), (reference_record, reference_start, 13)):
+            result = subprocess.run(
+                [tool_status()["ffmpeg_path"], "-v", "error", "-nostdin", "-threads", "1",
+                 "-ss", str(start), "-i", record_media_path(source), "-t", str(duration),
+                 "-an", "-vf", "fps=25,scale=24:14", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                capture_output=True, timeout=90, check=True)
+            frames = np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, 336, 3)
+            rgb = frames.astype(float).mean(axis=1) / 255
+            profiles.append(np.column_stack([
+                rgb / np.maximum(rgb.sum(axis=1, keepdims=True), .03),
+                np.log(np.maximum(rgb.mean(axis=1), .01))]))
+        refined = match_profiles(*profiles, expected_offset=1.5, sample_rate=25)
+        if refined is None:
+            return None
+        corrections.append(reference_start - clip_start + refined["offset_sec"])
+    if max(corrections) - min(corrections) > .08:
+        return None
+    return {**coarse, "offset_sec": float(np.median(corrections)),
+            "precision_sec": .04, "refined_offsets_sec": corrections}
+
+
+def recover_camera_sync(record, clips, records, cache_root):
+    """Try the recording-clock proposal first, then verified visual landmarks."""
+    references = [clip for clip in clips.values()
+                  if not any(clip.get(key) for key in
+                             ("error", "no_audio", "low_confidence", "unstable_sync"))]
+    references.sort(key=lambda clip: abs(float(clip.get("duration_sec") or 0)
+                                        - float((record.get("probe") or {}).get("duration") or 0)))
+    by_path = {item["path"]: item for item in records}
+    candidate = None
+    clock = recording_time(record)
+    for clip in references:
+        reference_record = by_path.get(clip.get("source_path"))
+        if reference_record is None:
+            continue
+        reference_clock = recording_time(reference_record)
+        expected = clock - reference_clock if clock is not None and reference_clock is not None else None
+        if expected is not None and abs(expected) > 10800:
+            expected = None
+        if candidate is None:
+            candidate = lighting_profile(record, cache_root)
+        reference = lighting_profile(reference_record, cache_root)
+        match = match_profiles(candidate, reference, expected) if expected is not None else None
+        method = "recording_clock_visual_verified" if match else "visual_lighting"
+        if match is None:
+            match = match_profiles(candidate, reference)
+        if match:
+            match = _refine_match(record, reference_record, match)
+        if match:
+            return {"offset_sec": float(clip["offset_sec"]) + match["offset_sec"],
+                    "sync_method": method, "non_audio_sync_verified": True,
+                    "visual_verification": {**match, "reference_clip_id": clip.get("clip_id"),
+                                            "reference_path": clip["source_path"]}}
+    return None
+
+
+def detect_fixed_camera(path, duration):
+    """Require stable background geometry at multiple points in the recording."""
+    import cv2
+    import numpy as np
+
+    if float(duration) < 5:
+        return {"fixed": False, "samples": []}
+    video = cv2.VideoCapture(str(path))
+    samples = []
+    try:
+        for fraction in (.08, .2, .35, .5, .65, .8, .92):
+            at = max(0., float(duration) - 1) * fraction
+            frames = []
+            for offset in (0., .5):
+                video.set(cv2.CAP_PROP_POS_MSEC, (at + offset) * 1000)
+                ok, frame = video.read()
+                if not ok:
+                    break
+                gray = cv2.cvtColor(cv2.resize(frame, (320, 180)), cv2.COLOR_BGR2GRAY)
+                frames.append(gray)
+            if len(frames) != 2:
+                continue
+            points = cv2.goodFeaturesToTrack(frames[0], 150, .02, 8)
+            if points is None or len(points) < 30:
+                continue
+            followed, status, _ = cv2.calcOpticalFlowPyrLK(frames[0], frames[1], points, None)
+            if followed is None or status is None:
+                continue
+            valid = status.reshape(-1).astype(bool)
+            if valid.sum() < 25:
+                continue
+            transform, inliers = cv2.estimateAffinePartial2D(
+                points.reshape(-1, 2)[valid], followed.reshape(-1, 2)[valid],
+                method=cv2.RANSAC, ransacReprojThreshold=1.5)
+            if transform is None or inliers is None or inliers.mean() < .55:
+                continue
+            displacement = float(np.linalg.norm(transform[:, 2])) / 320
+            rotation = abs(float(np.degrees(np.arctan2(transform[1, 0], transform[0, 0]))))
+            scale = abs(float(np.hypot(transform[0, 0], transform[1, 0])) - 1)
+            samples.append({"at_sec": at, "displacement": displacement,
+                            "rotation_deg": rotation, "scale_change": scale})
+    finally:
+        video.release()
+    stable = [sample for sample in samples if sample["displacement"] < .004
+              and sample["rotation_deg"] < .15 and sample["scale_change"] < .002]
+    return {"fixed": len(samples) >= 5 and len(stable) / len(samples) >= .85,
+            "samples": samples}
+
+
+def accept_verified_timing(clip, *, method):
+    # Legacy no_audio blocks Cut even after a confirmed manual anchor. Keep
+    # the physical audio fact separately and clear only that timing blocker.
+    # This does not add audio to the file or change the audio master.
+    clip["source_audio_missing"] = bool(clip.get("source_audio_missing") or clip.get("no_audio"))
+    clip.update(no_audio=False, low_confidence=False, unstable_sync=False,
+                sync_pending=False, sync_method=method)
+    return clip
+
+
+def recover_project_cameras(project, progress):
+    from core.stages.sync import load_sync_map, save_sync_map, sync_confidence_threshold
+    from core.normalization import global_cache_root
+    sync = load_sync_map(project, missing_ok=True)
+    if not sync:
+        return
+    records = project.data.get("inputs", {}).get("videos", [])
+    by_path = {record["path"]: record for record in records}
+    changed = False
+    for clip in sync.get("clips", {}).values():
+        if clip.get("manual_override"):
+            accept_verified_timing(clip, method="manual_visual_anchor")
+            changed = True
+            continue
+        if clip.get("error") or not (clip.get("no_audio") or clip.get("low_confidence")):
+            continue
+        record = by_path.get(clip.get("source_path"))
+        if record is None:
+            continue
+        progress(94, "Checking recording time and visual landmarks: " + Path(record["path"]).name)
+        try:
+            recovered = recover_camera_sync(record, sync["clips"], records, global_cache_root())
+        except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+            clip["visual_sync_error"] = type(exc).__name__
+            recovered = None
+        if recovered:
+            source_audio_missing = bool(clip.get("no_audio"))
+            clip.update(recovered)
+            accept_verified_timing(clip, method=recovered["sync_method"])
+            clip["source_audio_missing"] = source_audio_missing
+            clip["confidence"] = sync_confidence_threshold(project)
+        else:
+            clip["sync_pending"] = True
+        changed = True
+    if changed:
+        save_sync_map(project, sync)

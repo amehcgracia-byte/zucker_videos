@@ -1516,6 +1516,9 @@ class WizardRunner:
 
         try:
             outputs = stage.run(project, progress)
+            if stage.name == "sync":
+                from server.camera_sync import recover_project_cameras
+                recover_project_cameras(project, progress)
         except BaseException as exc:
             stage_state["elapsed_seconds"] = round(time.perf_counter() - stage_started, 3)
             stage_state.update({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})

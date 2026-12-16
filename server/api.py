@@ -1842,7 +1842,8 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
                         item["index"] for item in items
                         if not item["preview_ready"] and not item["preview_error"]
                         and item["thumbnail_status"] != "failed"
-                        and (target_shot is None or item["index"] == target_shot)
+                        and (target_shot is None or item["index"] == target_shot
+                             or project.data.get("settings", {}).get("wizard", {}).get("platform") == "youtube")
                     }
                     if missing:
                         review_previews.PREFETCH.start(project, priority=target_shot,
@@ -2036,11 +2037,16 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
                 return error_response('preview_limit', 'Full-shot review is limited to 30 seconds per shot', 400)
             segment['review_full_shot'] = True
         path = review_previews.preview_path(project, index, segment)
+        if request.args.get("ready") == "1":
+            if request.args.get("v") != path.stem[-8:] or not path.is_file():
+                return error_response("preview_changed", "Refresh the prepared shot", 409)
+            return send_file_with_range(str(path))
         if not path.is_file():
             if not can_prepare_review(project):
                 return error_response("wizard_busy", "Previews are made while reviewing shots", 409)
             try:
-                path = review_previews.render_preview(project, index, segment)
+                with review_previews.PRIORITY.foreground():
+                    path = review_previews.render_preview(project, index, segment)
             except Exception as exc:
                 LOGGER.warning("Review preview %s failed: %s", index, exc)
                 return error_response("preview_failed", "This shot preview could not be made", 500)
@@ -6230,21 +6236,58 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
 
     @app.post("/api/v1/settings/camera-types")
     def api_camera_types():
-        project=_require_project(state);body=_json_body();types=body.get('camera_types')
-        if body.get('project_id')!=str(project.folder):return error_response('stale_project','Reopen these videos',409)
-        sources={str(r['path']):r for r in project.data.get('inputs',{}).get('videos',[])}
-        if not isinstance(types,dict) or any(k not in sources or v not in ('360','fixed','moving') for k,v in types.items()):return error_response('bad_request','Choose registered cameras and valid camera types',400)
-        if any(Path(k).suffix.lower()=='.insv' and v!='360' for k,v in types.items()):return error_response('bad_request','Raw 360 recordings must stay 360 cameras',400)
-        edit=project.data.setdefault('settings',{}).setdefault('edit',{});old=edit.get('camera_types') or {}
-        if types==old:return jsonify(camera_types=types)
-        if state.wizard.status().get('status') in ('running','cancelling'):return error_response('wizard_busy','Wait for the current edit before changing camera types',409)
-        changed_projection=any((v=='360')!=((sources[k].get('probe') or {}).get('projection') in ('equirect','raw_insv') or sources[k].get('projection') in ('equirect','raw_insv')) for k,v in types.items())
-        edit['camera_types']=types;edit['camera_roles']={k:('fixed_rear' if v=='fixed' else 'handheld') for k,v in types.items() if v!='360'}
+        project = _require_project(state)
+        body = _json_body()
+        requested = body.get('camera_types')
+        if body.get('project_id') != str(project.folder):
+            return error_response('stale_project', 'Reopen these videos', 409)
+        sources = {str(record['path']): record for record in project.data.get('inputs', {}).get('videos', [])}
+        if (not isinstance(requested, dict)
+                or any(path not in sources or kind not in ('360', 'fixed', 'moving', 'auto')
+                       for path, kind in requested.items())):
+            return error_response('bad_request', 'Choose registered cameras and valid camera types', 400)
+        if any(Path(path).suffix.lower() == '.insv' and kind != '360' for path, kind in requested.items()):
+            return error_response('bad_request', 'Raw 360 recordings must stay 360 cameras', 400)
+        if state.wizard.status().get('status') in ('running', 'cancelling'):
+            return error_response('wizard_busy', 'Wait for the current edit before changing camera types', 409)
+        from server.camera_sync import detect_fixed_camera
+        edit = project.data.setdefault('settings', {}).setdefault('edit', {})
+        types = dict(requested)
+        for path, kind in requested.items():
+            if kind != 'auto':
+                continue
+            record = sources[path]
+            normalized = (record.get('normalized') or {}).get('path') or path
+            signature = {'size': Path(normalized).stat().st_size,
+                         'mtime_ns': Path(normalized).stat().st_mtime_ns}
+            cached = record.get('camera_motion_detection') or {}
+            if cached.get('source_signature') != signature:
+                try:
+                    cached = detect_fixed_camera(normalized, (record.get('probe') or {}).get('duration') or 0)
+                except (OSError, ValueError, RuntimeError):
+                    cached = {'fixed': False, 'samples': []}
+                cached['source_signature'] = signature
+                record['camera_motion_detection'] = cached
+            types[path] = 'fixed' if cached.get('fixed') else 'moving'
+        changed_projection = any((kind == '360') != ((sources[path].get('probe') or {}).get('projection')
+            in ('equirect', 'raw_insv') or sources[path].get('projection') in ('equirect', 'raw_insv'))
+            for path, kind in types.items())
+        changed = types != (edit.get('camera_types') or {})
+        edit['camera_type_modes'] = requested
+        edit['camera_types'] = types
+        edit['camera_roles'] = {path: 'fixed_rear' if kind == 'fixed' else 'handheld'
+                                for path, kind in types.items() if kind != '360'}
+        for path, kind in types.items():
+            if kind in ('fixed', 'moving'):
+                sources[path]['camera_role'] = edit['camera_roles'][path]
         if changed_projection:
             from core.camera_types import apply
-            for record in sources.values():apply(record,types)
-            for stage in project.data.get('stages',{}).values():stage.update(status='pending',fingerprint=None)
-        project.save();return jsonify(camera_types=types)
+            for record in sources.values():
+                apply(record, types)
+        if changed:
+            project.mark_all_stale_from('ingest')
+        project.save()
+        return jsonify(camera_types=types, camera_type_modes=requested)
 
     @app.post("/api/v1/settings/camera-roles")
     def api_camera_roles() -> Response:
@@ -6501,11 +6544,19 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
     def api_sync_anchor() -> Response:
         project = _require_project(state)
         body = _json_body()
+        if body.get("project_id") not in (None, str(project.folder)):
+            return error_response("stale_project", "Reopen this project before confirming timing", 409)
         clip_id = str(body.get("clip_id") or "").strip()
         if not clip_id or "master_sec" not in body or "clip_sec" not in body:
             return error_response("bad_request", "clip_id, master_sec, and clip_sec are required", 400)
         try:
             clip = set_manual_anchor(project, clip_id, body["master_sec"], body["clip_sec"])
+            from server.camera_sync import accept_verified_timing
+            from core.stages.sync import load_sync_map, save_sync_map
+            accept_verified_timing(clip, method="manual_visual_anchor")
+            sync_map = load_sync_map(project)
+            sync_map["clips"][clip_id] = clip
+            save_sync_map(project, sync_map)
             return jsonify({"ok": True, "offset_sec": clip["offset_sec"], "clip": clip})
         except (KeyError, FileNotFoundError) as exc:
             return error_response("not_found", str(exc), 404)
