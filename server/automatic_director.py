@@ -231,6 +231,7 @@ def refine(project,plan,coverage,beats,frames,*,start_index=None,progress=lambda
         for source in coverage.get('sources') or []:
             if source.get('projection') in ('equirect','raw_insv') or not _candidate_covers_slot(source,original,'youtube'):continue
             path=identity(source);quality=director_quality_for_segment(source,start,end)
+            if not (source.get('director_quality') or {}).get('windows'):quality['score']=.6
             from core.camera_types import kind as camera_kind
             fixed=camera_kind(project,source)=='fixed'
             group=[{'flat_framing':{'zoom':1.,'x':.5,'y':.5},'subject':'general','evidence':'wide_context'},*library.get(path,[])]
@@ -331,6 +332,9 @@ def candidate_for_project(project,progress=lambda *_:None):
     from core.stages.cut import load_coverage
     plan=read(project.artifacts_dir/'edit_plan.json')
     coverage=load_coverage(project)
+    from core.shot_quality import analyze_handheld_director_quality
+    def quality_progress(fraction,detail):progress(round(fraction*10),'Checking camera quality: '+detail)
+    coverage={**coverage,'sources':analyze_handheld_director_quality(project,coverage.get('sources') or [],quality_progress)}
     beats_path=project.artifacts_dir/'beats.json'
     beats=json.loads(beats_path.read_text()) if beats_path.is_file() else {}
     boundary=human_boundary(project,plan)

@@ -1261,7 +1261,7 @@ class WizardRunner:
                     review_prefetch.submit(index, segment)
                 def compact_shot(index,segment):
                     if job.cancel_event.is_set():raise WizardCancelled()
-                    # Source measurements remain in coverage.json. A plan
+                    # Source measurements remain in the quality cache. A plan
                     # must not repeat the entire analysis in every shot.
                     segment.pop("director_quality",None)
                 edit_stage.shot_ready = compact_shot if automatic_direction else prefetch_shot
