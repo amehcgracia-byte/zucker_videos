@@ -6,6 +6,7 @@ import pytest
 
 
 def test_start_requires_pending_camera_resolution_before_building(tmp_path, monkeypatch):
+    monkeypatch.setenv('ZUCKER_DATA_ROOT',str(tmp_path/'data'))
     from core.project import create_project
     from server.api import create_app
     app = create_app()
@@ -26,7 +27,8 @@ def test_start_requires_pending_camera_resolution_before_building(tmp_path, monk
     assert result.json["cameras"] == [{"filename": "silent.mp4", "clip_id": "silent"}]
 
 
-def test_comparing_real_registered_frames_does_not_confirm_timing(tmp_path):
+def test_comparing_real_registered_frames_does_not_confirm_timing(tmp_path,monkeypatch):
+    monkeypatch.setenv('ZUCKER_DATA_ROOT',str(tmp_path/'data'))
     executable = shutil.which("ffmpeg")
     if not executable:
         pytest.skip("FFmpeg unavailable")

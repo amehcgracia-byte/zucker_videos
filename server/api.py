@@ -5920,6 +5920,24 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
             )
         return jsonify({"ok": True})
 
+    @app.post("/api/v1/wizard/recover-sync")
+    def api_wizard_recover_sync() -> Response:
+        body = _json_body()
+        project = state.project
+        page_id = body.get("page_id")
+        if project is None or body.get("project_id") != str(project.folder):
+            return error_response("project_mismatch", "Reopen this project before synchronizing cameras", 409)
+        if not isinstance(page_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", page_id):
+            return error_response("bad_request", "A valid page identity is required", 400)
+        if (state.composition.status(project) or {}).get("status") in {"running", "cancelling"}:
+            return error_response("wizard_busy", "Wait for the current render", 409)
+        try:
+            state.composition.reset()
+            job = state.wizard.recover_camera_timing(project, page_id)
+            return jsonify(serialize_wizard_job(job)), 202
+        except RuntimeError as exc:
+            return error_response("wizard_busy", str(exc), 409)
+
     @app.post("/api/v1/wizard/heartbeat")
     def api_wizard_heartbeat() -> Response:
         body = _json_body()
@@ -6613,6 +6631,8 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
     def api_sync_anchor() -> Response:
         project = _require_project(state)
         body = _json_body()
+        if state.wizard.status().get("status") in {"running", "cancelling"}:
+            return error_response("wizard_busy", "Wait for automatic synchronization to finish before adjusting it", 409)
         if body.get("project_id") not in (None, str(project.folder)):
             return error_response("stale_project", "Reopen this project before confirming timing", 409)
         clip_id = str(body.get("clip_id") or "").strip()

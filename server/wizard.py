@@ -67,6 +67,7 @@ class WizardJob:
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     cancel_requested_at: float | None = None
     background_ingest: bool = False
+    visual_recovery: bool = False
     page_id: str | None = field(default=None, repr=False)
     page_deadline: float | None = field(default=None, repr=False)
 
@@ -196,6 +197,57 @@ class WizardRunner:
         job.message = t("cancelled")
         job.error = None
         job.technical_details = None
+
+    def recover_camera_timing(self, project: Project, page_id: str) -> WizardJob:
+        """Recover pending cameras without re-ingesting or repeating audio sync."""
+        if not isinstance(page_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", page_id):
+            raise ValueError("Invalid page identity")
+        with self._lock:
+            current = self._job
+            if current and current.status == "running":
+                if current.visual_recovery and current.page_id == page_id and same_project_path(current.project_path, str(project.folder)):
+                    return current
+                raise RuntimeError("A job is already active")
+            if not self.reset():
+                raise RuntimeError("The previous job is still stopping")
+            job = WizardJob(id="current", message="Synchronizing cameras automatically…", stage="sync",
+                            visual_recovery=True, started_at=time.time())
+            _attach_project(job, project)
+            if not _acquire_job_project_lock(job, project):
+                raise RuntimeError("This project's pipeline is already running")
+            self._job = job
+            self._finish_requested = False
+            self.claim_page(page_id)
+            self._thread = threading.Thread(target=self._recover_camera_timing, args=(job, project),
+                                            daemon=True, name="wizard-visual-sync")
+            self._thread.start()
+            return job
+
+    def _recover_camera_timing(self, job: WizardJob, project: Project) -> None:
+        from server.camera_sync import cancellation_checks, pending_camera_timing, recover_project_cameras
+        def progress(_percent, detail):
+            if job.cancel_event.is_set():
+                raise WizardCancelled()
+            job.detail = detail
+            job.progress_updated_at = time.time()
+        try:
+            with cancellation_checks(lambda: progress(0, job.detail or "Comparing camera motion…")):
+                recover_project_cameras(project, progress)
+            pending = pending_camera_timing(project)
+            job.progress = 100
+            job.status = "waiting_sync" if pending else "waiting_choice"
+            job.message = "Automatic synchronization needs more evidence" if pending else "Cameras synchronized"
+            job.detail = "The cameras remain saved. You can retry automatic synchronization." if pending else "Ready to build the edit"
+            self._prepared_project = project if not pending else None
+        except WizardCancelled:
+            self._mark_cancelled(job)
+        except Exception as exc:
+            LOGGER.exception("Automatic camera recovery failed")
+            job.status = "failed"
+            job.error = _friendly_error(exc)
+            job.message = "Could not finish automatic synchronization"
+        finally:
+            _release_job_project_lock(job)
 
     def prepare(self, *, name: str, master_path: str, songs_path: str | None, video_paths: list[str], platform: str = "youtube") -> WizardJob:
         """Create/register a project and run ingest + sync while the user chooses an edit type."""

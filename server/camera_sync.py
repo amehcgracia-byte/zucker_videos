@@ -221,11 +221,12 @@ def recover_camera_sync(record, clips, records, cache_root):
     """Try the recording-clock proposal first, then verified visual landmarks."""
     references = [clip for clip in clips.values()
                   if not any(clip.get(key) for key in
-                             ("error", "no_audio", "low_confidence", "unstable_sync"))]
+                             ("error", "no_audio", "low_confidence", "unstable_sync", "sync_pending"))]
     references.sort(key=lambda clip: abs(float(clip.get("duration_sec") or 0)
                                         - float((record.get("probe") or {}).get("duration") or 0)))
     by_path = {item["path"]: item for item in records}
     candidate = None
+    motion_candidate = None
     clock = recording_time(record)
     timecode = recording_timecode(record)
     for clip in references:
@@ -241,6 +242,55 @@ def recover_camera_sync(record, clips, records, cache_root):
                 proposals.append(("timecode_visual_verified", delta))
         if clock is not None and reference_clock is not None and abs(clock - reference_clock) <= 10800:
             proposals.append(("recording_clock_visual_verified", clock - reference_clock))
+        from core.stages.base import file_signature
+        from server.visual_motion_sync import (VERSION as motion_version, coarse_alignment, sample_profile,
+                                                select_landmarks, verify_alignment, verify_other_reference)
+        checkpoint = _CHECK_CANCEL.get()
+        if motion_candidate is None:
+            motion_candidate = sample_profile(record, cache_root, _run_media, checkpoint=checkpoint)
+        motion_reference = sample_profile(reference_record, cache_root, _run_media, checkpoint=checkpoint)
+        motion_match = None
+        motion_method = "visual_motion_verified"
+        for proposal_method, expected in [*proposals, ("visual_motion_verified", None)]:
+            coarse = coarse_alignment(motion_candidate, motion_reference, expected)
+            if coarse:
+                motion_match = verify_alignment(record, reference_record, coarse, motion_candidate,
+                                                 motion_reference, cache_root, _run_media, checkpoint)
+                if motion_match:
+                    motion_method = proposal_method.replace("visual_verified", "motion_verified")
+                    break
+        if motion_match:
+            master_offset = float(clip["offset_sec"]) + motion_match["offset_sec"]
+            corroboration = []
+            for other in references:
+                if other is clip or other.get("source_path") not in by_path:
+                    continue
+                try:
+                    check = verify_other_reference(record, by_path[other["source_path"]],
+                                                   master_offset - float(other["offset_sec"]),
+                                                   motion_match["landmarks"], cache_root, _run_media, checkpoint)
+                    if check is None:
+                        other_profile = sample_profile(by_path[other["source_path"]], cache_root, _run_media, checkpoint=checkpoint)
+                        expected = master_offset - float(other["offset_sec"])
+                        overlap = {"offset_sec": expected, "overlap_start": max(0., -expected),
+                                   "overlap_end": min(len(motion_candidate) / 2, len(other_profile) / 2 - expected)}
+                        extra = [{**item, "score": item["coarse_score"]} for item in
+                                 select_landmarks(motion_candidate, other_profile, overlap)]
+                        check = verify_other_reference(record, by_path[other["source_path"]], expected, sorted(extra, key=lambda item: item["score"], reverse=True)[:3],
+                                                       cache_root, _run_media, checkpoint)
+                except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
+                    continue
+                if check:
+                    corroboration.append({**check, "reference_clip_id": other.get("clip_id"),
+                                          "reference_path": other["source_path"]})
+            return {"offset_sec": master_offset, "sync_method": motion_method,
+                    "non_audio_sync_verified": True,
+                    "visual_verification": {**motion_match, "algorithm_version": motion_version,
+                                            "reference_clip_id": clip.get("clip_id"),
+                                            "reference_path": clip["source_path"],
+                                            "source_signature": file_signature(record_media_path(record)),
+                                            "reference_signature": file_signature(record_media_path(reference_record)),
+                                            "reference_checks": corroboration}}
         if candidate is None:
             candidate = lighting_profile(record, cache_root)
         reference = lighting_profile(reference_record, cache_root)
@@ -392,12 +442,13 @@ def recover_project_cameras(project, progress):
     records = project.data.get("inputs", {}).get("videos", [])
     by_path = {record["path"]: record for record in records}
     changed = False
+    timing_changed = False
     for clip in sync.get("clips", {}).values():
         if clip.get("manual_override"):
             accept_verified_timing(clip, method="manual_visual_anchor")
             changed = True
             continue
-        if clip.get("error") or not (clip.get("no_audio") or clip.get("low_confidence")):
+        if clip.get("error") or not any(clip.get(key) for key in ("no_audio", "low_confidence", "unstable_sync", "sync_pending")):
             continue
         record = by_path.get(clip.get("source_path"))
         if record is None:
@@ -410,12 +461,22 @@ def recover_project_cameras(project, progress):
             recovered = None
         if recovered:
             source_audio_missing = bool(clip.get("no_audio"))
+            clip.setdefault("audio_confidence", clip.get("confidence"))
+            if clip.get("verification"):
+                clip.setdefault("audio_verification", clip["verification"])
             clip.update(recovered)
             accept_verified_timing(clip, method=recovered["sync_method"])
             clip["source_audio_missing"] = source_audio_missing
             clip["confidence"] = sync_confidence_threshold(project)
+            clip["verification"] = {"method": recovered["sync_method"],
+                                    "delta_sec": (recovered.get("visual_verification") or {}).get("max_deviation_sec", 0),
+                                    "non_audio": True}
+            timing_changed = True
         else:
             clip["sync_pending"] = True
         changed = True
     if changed:
         save_sync_map(project, sync)
+    if timing_changed:
+        project.mark_all_stale_from("cut")
+        project.save()

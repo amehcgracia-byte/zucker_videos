@@ -65,6 +65,7 @@ def test_confirmed_silent_camera_is_eligible_without_faking_audio():
 
 
 def test_recovery_persists_verified_timing_and_keeps_unmatched_camera(tmp_path, monkeypatch):
+    monkeypatch.setenv('ZUCKER_DATA_ROOT',str(tmp_path/'data'))
     import json
     from core.project import create_project
     from server.camera_sync import recover_project_cameras

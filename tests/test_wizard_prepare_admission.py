@@ -7,7 +7,7 @@ def test_repeated_prepare_observes_same_job_without_cancelling(tmp_path, monkeyp
     from core.project import create_project
     from server.api import create_app
     from server.wizard import WizardJob
-    monkeypatch.setenv("ZUCKER_APP_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ZUCKER_DATA_ROOT", str(tmp_path / "home"))
     app = create_app()
     state = app.config["ZUCKER_STATE"]
     project = create_project("Admission", str(tmp_path / "admission.zuckervid"))
