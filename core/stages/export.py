@@ -101,7 +101,7 @@ SPHERICAL_NORMAL_FOV_MIN = NORMAL_FOV_MIN
 SPHERICAL_NORMAL_FOV_MAX = NORMAL_FOV_MAX
 SPHERICAL_MAX_HOLD_YAW_DEG = 16.0
 INTRO_DURATION = 10.0
-COLOR_PROFILE_VERSION = 8
+COLOR_PROFILE_VERSION = 9
 REEL_LETTERBOX_CACHE_VERSION = 2
 REEL_LETTERBOX_BLUR_SIGMA = 18.0
 # Reel logos are composed after the base export by Overlay & Captions. Keep
@@ -704,6 +704,24 @@ def _segment_worker_count(project: Project, segment_count: int) -> int:
     return max(1, min(workers, segment_count or 1))
 
 
+def _render_schedule(project: Project, segments: list[dict[str, Any]]) -> tuple[str, list[tuple[int, dict[str, Any]]]]:
+    """Keep adjacent reads together for originals on a Mac external volume.
+
+    Each segment is still rendered and assembled under its authored index.
+    Longest-first remains useful for sources on local storage; on /Volumes it
+    made 100+ independent FFmpeg seeks jump back and forth over large files.
+    """
+    indexed=list(enumerate(segments,start=1))
+    def source(item):
+        segment=item[1]
+        return str(_segment_source_info(project,segment).get('source_path') or '')
+    external=any(source(item).startswith('/Volumes/') for item in indexed)
+    if external:
+        return 'source_time',sorted(indexed,key=lambda item:(
+            source(item),float(item[1].get('clip_start_sec') or 0),item[0]))
+    return 'longest_first',sorted(indexed,key=lambda item:float(item[1].get('duration_sec') or 0),reverse=True)
+
+
 def _verification_overlap_enabled(project: Project) -> bool:
     """Measured pipeline; unknown or small memory retains serial checks."""
     if not project.data.get("settings", {}).get("export", {}).get("overlap_segment_verification", True):
@@ -906,11 +924,9 @@ def _render_plan(
             verification_executor = (stack.enter_context(ThreadPoolExecutor(max_workers=1))
                                      if _verification_overlap_enabled(project) else None)
             executor = stack.enter_context(ThreadPoolExecutor(max_workers=segment_workers))
-            # Queue long shots first; completed workers immediately take the
-            # next shot. Original indices still determine the final edit order.
-            scheduled = sorted(enumerate(render_segments, start=1),
-                               key=lambda item: float(item[1].get("duration_sec") or 0),
-                               reverse=True)
+            # Original indices still determine the final edit order.
+            schedule_name,scheduled = _render_schedule(project,render_segments)
+            phase_times['schedule']=schedule_name
             for index, segment in scheduled:
                 future = executor.submit(render_worker, index, segment)
                 futures[future] = (index, segment)
@@ -5750,7 +5766,11 @@ def _measured_color_profiles(project: Project, segments: list[dict[str, Any]], w
         clip_segment = next(item for item in segments if str(item.get("clip_path") or "") == path)
         light = light_profile(project, clip_segment, profile, light_target)
         if light:
-            corrected[path]['brightness_adjust'] = 0.0  # recovery and camera colour matching are independent
+            # Shadow recovery is additional to positive camera matching. Do
+            # not pull a brighter camera down to a dark reference: the auto
+            # curve may already have lifted that reference's midtones.
+            if (light.get('video_light') or {}).get('auto'):
+                corrected[path]['brightness_adjust'] = max(0.,float(corrected[path].get('brightness_adjust') or 0.))
             corrected[path].update(light)
     artifact = {
         "version": COLOR_PROFILE_VERSION,

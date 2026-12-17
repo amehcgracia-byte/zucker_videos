@@ -3,11 +3,25 @@ import subprocess
 import sys
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from core.ffmpeg import FFmpegError
 from core.stages import export
+
+
+def test_external_camera_schedule_reads_adjacent_source_times_without_changing_indices():
+    project=SimpleNamespace(data={'inputs':{'videos':[]}})
+    shots=[{'source_path':path,'clip_start_sec':at,'duration_sec':duration}
+           for path,at,duration in [('/Volumes/Camera/A.mp4',30,8),('/Volumes/Camera/B.mp4',12,9),
+                                    ('/Volumes/Camera/A.mp4',10,2),('/Volumes/Camera/B.mp4',4,3)]]
+    name,scheduled=export._render_schedule(project,shots)
+    assert name=='source_time'
+    assert [index for index,_ in scheduled]==[3,1,4,2]
+    assert [item for _,item in scheduled]==[shots[i-1] for i in (3,1,4,2)]
+    local=[{**shot,'source_path':shot['source_path'].replace('/Volumes/Camera','/tmp')} for shot in shots]
+    assert [index for index,_ in export._render_schedule(project,local)[1]]==[2,1,4,3]
 
 
 def test_integrity_detects_same_size_rewrite_with_restored_mtime(tmp_path, monkeypatch):

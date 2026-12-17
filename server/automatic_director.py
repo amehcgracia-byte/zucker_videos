@@ -9,8 +9,35 @@ from collections import Counter
 from pathlib import Path
 import numpy as np
 
-VERSION=1
+VERSION=2
 _HISTORY={}
+
+
+def _automatic_zoom_limit(project, source):
+    """Keep an automatic HD crop above 720 source pixels vertically.
+
+    Analysis frames are only 180 px high and cannot reveal how badly a
+    close-up will enlarge the original. Read the registered camera metadata,
+    not the analysis proxy's dimensions.
+    """
+    path=identity(source)
+    records=project.data.get('inputs',{}).get('videos') or []
+    record=next((item for item in records if path in {
+        str(item.get('path') or ''),str((item.get('normalized') or {}).get('path') or '')}),source)
+    probe=record.get('probe') or {}
+    try:height=int(probe.get('height') or 0)
+    except (TypeError,ValueError):height=0
+    # Fixed views may receive the renderer's additional 14% motion crop.
+    return round(min(2.4,max(1.,height/(720*1.14))),3) if height else 1.3
+
+
+def _quality_safe_view(view, limit):
+    candidate=copy.deepcopy(view)
+    framing=candidate['flat_framing']
+    if float(framing['zoom'])>limit:
+        candidate['requested_zoom']=float(framing['zoom'])
+        framing['zoom']=limit
+    return candidate
 
 
 def identity(shot):return str(shot.get('source_path') or shot.get('path') or shot.get('clip_path') or '')
@@ -156,6 +183,9 @@ def choose(options,history,view_history,context):
     for o in viable:
         path=o['source'];view=(path,framing_key(o['view']));visual=o['visual']
         score=visual['score']+.14*min(1.,visual['activity']/.045)
+        # A tiny 180 px analysis crop can look sharp even when its 1080p
+        # export is visibly blocky. Prefer an equally good wider view.
+        score-=.14*max(0.,float(o['view']['flat_framing'].get('zoom',1))-1.)
         score+=.12*float(o.get('director_score',1))
         if context.get('lead') and _matches(o['view']['subject'],context['lead']):score+=.38
         wide=o['view']['subject']=='general'
@@ -240,7 +270,9 @@ def refine(project,plan,coverage,beats,frames,*,start_index=None,progress=lambda
             if not len(pictures):continue
             if fixed:group+=action_details(pictures)
             else:group=group[:1]
-            for view in group:
+            zoom_limit=_automatic_zoom_limit(project,source)
+            for raw_view in group:
+                view=_quality_safe_view(raw_view,zoom_limit)
                 visual=crop_score(pictures,view['flat_framing'])
                 options.append({'source':path,'record':source,'view':view,'visual':visual,'director_score':quality['score'],'at':start})
         if not options or max(o['visual']['score'] for o in options)<.4:continue
@@ -268,6 +300,9 @@ def refine(project,plan,coverage,beats,frames,*,start_index=None,progress=lambda
         s['performer_view_name']=view['subject'];s['editorial_subject']=view['subject']
         s['automatic_direction']={'version':VERSION,'evidence':view['evidence'],'visual':target['visual'],
                                   'music':context,'movement':movement,'source_identity':path}
+        if view.get('requested_zoom'):
+            s['automatic_direction']['quality_limited_zoom']={
+                'requested':view['requested_zoom'],'used':view['flat_framing']['zoom']}
         s['manual_view']=False
         output['segments'][index]=s;changed.append(index);history.append(path);view_history.append((path,framing_key(view)))
         progress(round(100*len(changed)/max(1,len(plan['segments'])-boundary)),f'Choosing expressive camera views {len(changed)}/{len(plan["segments"])-boundary}')

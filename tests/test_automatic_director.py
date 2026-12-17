@@ -2,7 +2,20 @@ import copy,json
 import numpy as np
 
 from core.project import create_project
-from server.automatic_director import refine,repeated_cycle,crop_score,_movement
+from server.automatic_director import refine,repeated_cycle,crop_score,_movement,_automatic_zoom_limit,_quality_safe_view
+
+
+def test_automatic_closeup_uses_registered_original_pixel_budget(tmp_path):
+    p=create_project('Pixel budget',str(tmp_path/'budget.zuckervid'))
+    original=str(tmp_path/'original.mp4');proxy=str(tmp_path/'small.mp4')
+    p.data['inputs']['videos']=[{'path':original,'normalized':{'path':proxy},'probe':{'width':1440,'height':1080}}]
+    limit=_automatic_zoom_limit(p,{'path':proxy,'probe':{'width':640,'height':360}})
+    assert 1.3<limit<1.32
+    named={'flat_framing':{'zoom':6.,'x':.4,'y':.3},'subject':'Sax','evidence':'human_named_view'}
+    automatic=_quality_safe_view(named,limit)
+    assert automatic['flat_framing']['zoom']==limit
+    assert automatic['requested_zoom']==6.
+    assert named['flat_framing']['zoom']==6.  # authored view remains intact
 
 
 def test_recognizes_short_repeating_sequences_without_forcing_camera_turns():
@@ -46,6 +59,7 @@ def test_tail_only_keeps_every_human_edit_and_timing_and_disambiguates_sources(t
     assert [(s['master_start_sec'],s['duration_sec']) for s in plan['segments']]==[(s['master_start_sec'],s['duration_sec']) for s in baseline]
     assert len({s['source_path'] for s in plan['segments'][5:]})==3
     assert all(s.get('automatic_direction',{}).get('source_identity')==s['source_path'] for s in plan['segments'][5:])
+    assert all((s.get('flat_framing') or {}).get('zoom',1)<=1.3 for s in plan['segments'][5:])
     assert shots==baseline
 
 
