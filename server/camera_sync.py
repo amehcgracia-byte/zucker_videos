@@ -5,6 +5,8 @@ import datetime
 import subprocess
 import re
 import time
+import math
+import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
 from fractions import Fraction
@@ -318,6 +320,67 @@ def accept_verified_timing(clip, *, method):
     clip.update(no_audio=False, low_confidence=False, unstable_sync=False,
                 sync_pending=False, sync_method=method)
     return clip
+
+
+def compare_camera_frames(project, candidate_id, reference_id, candidate_sec, reference_sec):
+    """Show actual registered frames; choosing a match remains a separate action."""
+    from core.stages.sync import load_sync_map, record_for_clip_id
+    clips = load_sync_map(project)["clips"]
+    if candidate_id == reference_id:
+        raise ValueError("Choose a different synchronized reference camera")
+    candidate, reference = clips[candidate_id], clips[reference_id]
+    if any(reference.get(key) for key in ("error", "no_audio", "low_confidence", "unstable_sync", "sync_pending")):
+        raise ValueError("The reference camera needs verified timing")
+    times = [float(candidate_sec), float(reference_sec)]
+    if any(not math.isfinite(value) or value < 0 for value in times):
+        raise ValueError("Choose valid frame times in seconds")
+    offset = float(reference["offset_sec"])
+    ranges = reference.get("offset_ranges") or []
+    if ranges:
+        matching = next((span for span in ranges if float(span["clip_start_sec"]) <= times[1] < float(span["clip_end_sec"])), None)
+        if matching is None:
+            raise ValueError("Choose a frame inside a verified reference range")
+        offset = float(matching["offset_sec"])
+    master_sec = times[1] + offset
+    if not math.isfinite(master_sec) or master_sec < 0:
+        raise ValueError("Choose a reference frame after the master audio starts")
+    frames = []
+    for clip_id, at in zip((candidate_id, reference_id), times):
+        record = record_for_clip_id(project, clip_id)
+        path = record_media_path(record)
+        duration = float(ffprobe(path)["format"]["duration"])
+        if at >= duration:
+            raise ValueError("The selected frame is beyond the end of the camera recording")
+        result = _run_media([tool_status()["ffmpeg_path"], "-v", "error", "-nostdin", "-threads", "1",
+                             "-ss", str(at), "-i", path, "-an", "-frames:v", "1",
+                             "-vf", "scale=640:360:force_original_aspect_ratio=decrease", "-threads", "1",
+                             "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "-"], timeout=20)
+        if not result.stdout.startswith(b"\xff\xd8") or len(result.stdout) > 256000:
+            raise ValueError("Could not read the selected camera frame")
+        frames.append({"filename": Path(record["path"]).name, "time_sec": at,
+                       "image": "data:image/jpeg;base64," + base64.b64encode(result.stdout).decode("ascii")})
+    return {"candidate": frames[0], "reference": frames[1], "master_sec": master_sec,
+            "timing_confirmed": False}
+
+
+def pending_camera_timing(project):
+    from core.fillers import filler_paths
+    from core.stages.sync import load_sync_map
+    sync = load_sync_map(project, missing_ok=True) or {}
+    if not sync:
+        return []
+    fillers = filler_paths(project)
+    result = []
+    for record in project.data.get("inputs", {}).get("videos", []):
+        if record["path"] in fillers:
+            continue
+        found = next(((key, clip) for key, clip in sync.get("clips", {}).items()
+                      if record["path"] in (clip.get("source_path"), clip.get("path"))), None)
+        if found is None or any(found[1].get(key) for key in
+                                ("error", "no_audio", "low_confidence", "unstable_sync", "sync_pending")):
+            result.append({"filename": Path(record["path"]).name,
+                           "clip_id": found[0] if found else None})
+    return result
 
 
 def recover_project_cameras(project, progress):

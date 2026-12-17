@@ -1615,6 +1615,13 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
         requested_id = str(body.get("project_id") or "")
         if requested_id and (state.project is None or not same_project_path(requested_id, str(state.project.folder))):
             return error_response("project_mismatch", "The selected project is no longer open", 409)
+        if (state.project is not None and body.get("platform") == "youtube"
+                and state.project.data["stages"]["sync"].get("status") == "done"
+                and _project_matches_inputs(state.project, str(body.get("master") or ""), body.get("songs") or None, body.get("videos") or [])):
+            from server.camera_sync import pending_camera_timing
+            pending = pending_camera_timing(state.project)
+            if pending:
+                return jsonify(error={"code": "camera_sync_required", "message": "Confirm camera timing before building the edit"}, cameras=pending), 409
         if body.get("platform") == "show":
             if state.project is None:
                 return error_response("bad_request", "Save the project location first", 400)
@@ -6582,6 +6589,25 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
             return error_response("not_found", str(exc), 404)
         except (TypeError, ValueError) as exc:
             return error_response("bad_request", str(exc), 400)
+
+    @app.post("/api/v1/stages/sync/compare")
+    def api_sync_compare() -> Response:
+        project = _require_project(state)
+        body = _json_body()
+        if body.get("project_id") != str(project.folder):
+            return error_response("stale_project", "Reopen this project before comparing cameras", 409)
+        if state.wizard.status().get("status") in {"running", "cancelling"}:
+            return error_response("wizard_busy", "Wait for preparation to stop before comparing frames", 409)
+        try:
+            from server.camera_sync import compare_camera_frames
+            return jsonify(compare_camera_frames(project, str(body["clip_id"]), str(body["reference_id"]),
+                                                 body["clip_sec"], body["reference_sec"]))
+        except KeyError:
+            return error_response("not_found", "Choose cameras registered in this project", 404)
+        except (TypeError, ValueError, OSError) as exc:
+            return error_response("bad_request", str(exc), 400)
+        except (RuntimeError, subprocess.SubprocessError):
+            return error_response("frame_unavailable", "Could not load the selected camera frames", 422)
 
     @app.post("/api/v1/stages/sync/anchor")
     def api_sync_anchor() -> Response:
