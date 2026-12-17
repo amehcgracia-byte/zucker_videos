@@ -43,7 +43,9 @@ def document_path(p, kind):
         return setup_path(p)
     return p.artifacts_dir/names[kind]
 
-def revision(data):return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()[:20]
+def revision(data):
+    from server.document_cache import revision as cached_revision
+    return cached_revision(data) or hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()[:20]
 
 def snapshot(p,kind,data):
     shots=[];clock=0.;fps=int(data.get('fps') or 30)
@@ -112,7 +114,9 @@ def validated_shot_keyframes(raw, duration, projection_preset="linear"):
 
 def register_edit_timeline(app,project,invalidate):
     def load(kind):
-        p=project();path=document_path(p,kind);return p,path,json.loads(path.read_text())
+        p=project();path=document_path(p,kind)
+        from server.document_cache import read
+        return p,path,read(path,mutable=request.method!='GET',shallow_segments=request.endpoint=='patch_music_shot')
     @app.get('/api/v1/edit/timeline')
     def get_timeline():
         try:
@@ -318,9 +322,19 @@ def register_edit_timeline(app,project,invalidate):
             with LOCK:
                 p,path,data=load('music')
                 if app.config.get('MONTARA_EDIT_BUSY',lambda:False)():return jsonify(error={'message':'Wait for the current render to finish.'}),409
-                if body.get('project_id')!=str(p.folder) or body.get('revision')!=revision(data):return jsonify(error={'message':'The edit changed. Reopen this shot.'}),409
+                from server.document_cache import file_revision
+                if body.get('project_id')!=str(p.folder) or body.get('revision')!=file_revision(path):return jsonify(error={'message':'The edit changed. Reopen this shot.'}),409
                 i=int(body['index']);choice=int(body['choice'])
                 if not 0<=i<len(data['segments']):raise ValueError('Choose an existing shot')
+                automatic=body.get('automatic_edit',False)
+                if type(automatic) is not bool:raise ValueError('Choose an automatic edit or a manual edit')
+                if automatic:
+                    if any(key in body for key in ('remember_musician','selected_musician_view','performer_roles')):
+                        raise ValueError('Automatic editing cannot change saved musician views')
+                    from server.automatic_director import human_boundary
+                    if i<human_boundary(p,data):return jsonify(error={'message':'This part contains saved human edits; keep it unchanged.'}),409
+                if any(key in body for key in ('camera_motion','automatic_evidence')) and not automatic:
+                    raise ValueError('Automatic direction requires its protected edit mode')
                 choices=music_choices(p,data,i)
                 if not 0<=choice<len(choices):raise ValueError('Choose one of this shot’s cameras')
                 if body.get('apply_to_source') is not False and body.get('apply_to_source') is not None:
@@ -335,7 +349,7 @@ def register_edit_timeline(app,project,invalidate):
                 if component=='framing' and 'video_light' in body:raise ValueError('Save light separately from framing')
                 # A manually edited shot is an immutable boundary: never
                 # redistribute the initial auto-generated edit from here.
-                untouched_segments = copy.deepcopy(data['segments'])
+                untouched_segments = tuple(data['segments'])
                 before=data['segments'][i];s=copy.deepcopy(choices[choice])
                 playback_speed=float(body.get('playback_speed',before.get('playback_speed',1.0)))
                 if not math.isfinite(playback_speed) or not .5<=playback_speed<=2.0:raise ValueError('Choose a shot speed between 0.5x and 2x')
@@ -485,8 +499,31 @@ def register_edit_timeline(app,project,invalidate):
                         raise ValueError('A shot edit attempted to change another shot')
                 for key in ('camera_usage','spherical_shot_usage'):data.pop(key,None)
                 assert all(data['segments'][j] == old for j,old in enumerate(untouched_segments) if j != i)
-                atomic_write_json(path,data)
-                record(p,'music.camera.corrected',before,s,evidence={'shot':i})
+                if automatic:
+                    from core.stages.edit import _valid_motion_recipe
+                    motion=body.get('camera_motion')
+                    if motion is not None:
+                        allowed={'type','movement','zoom_start','zoom_end','pan_x_start','pan_x_end','pan_y_start','pan_y_end','enforce_top_edge','library_version','speed_factor'}
+                        if (not isinstance(motion,dict) or set(motion)-allowed or motion.get('type')!='ken_burns'
+                                or type(motion.get('enforce_top_edge')) is not bool or motion.get('library_version')!=1
+                                or not _valid_motion_recipe(motion)):
+                            raise ValueError('Choose one supported camera movement')
+                        for key in ('zoom_start','zoom_end','pan_x_start','pan_x_end','pan_y_start','pan_y_end','speed_factor'):
+                            value=motion.get(key)
+                            lo,hi=(1,1.38) if key.startswith('zoom') else (.25,2) if key=='speed_factor' else (0,1)
+                            if type(value) not in (int,float) or not math.isfinite(value) or not lo<=value<=hi:
+                                raise ValueError('Camera movement exceeds its safe range')
+                        s['motion']=copy.deepcopy(motion);s.pop('flat_framing',None);s['motion_enabled']=True
+                    else:s.pop('motion',None)
+                    evidence=body.get('automatic_evidence') or {'version':1}
+                    if not isinstance(evidence,dict) or evidence.get('version')!=1 or len(json.dumps(evidence,allow_nan=False))>2048:
+                        raise ValueError('Invalid automatic direction evidence')
+                    if evidence.get('source_identity',s.get('source_path'))!=s.get('source_path'):
+                        raise ValueError('Direction evidence belongs to another source')
+                    s['automatic_direction']=copy.deepcopy(evidence);s['manual_view']=False;s.pop('director_quality',None)
+                from server.document_cache import write as write_document
+                write_document(path,data)
+                record(p,'music.camera.corrected',{k:v for k,v in before.items() if k!='director_quality'} if automatic else before,s,method='automatic' if automatic else 'human',evidence={'shot':i})
                 return jsonify(snapshot(p,'music',data))
         except (OSError,ValueError,KeyError,TypeError,IndexError) as e:return jsonify(error={'message':str(e)}),400
 
@@ -507,11 +544,18 @@ def register_edit_timeline(app,project,invalidate):
             f=str(tool_status().get('ffmpeg_path') or 'ffmpeg')
             filters=[]
             if request.args.get('original')!='1':
-                from core.video_light import resolved_profile, validate as validate_light
+                from core.video_light import resolved_profiles, settings as light_settings, validate as validate_light
                 from core.stages.export import _color_filter
                 if request.args.get('light'):
                     shot={**shot,'video_light':validate_light(json.loads(request.args['light']))}
-                color=resolved_profile(p,shot)
+                spec=light_settings(p,shot)
+                color={}
+                if spec is not None:
+                    # Analysis windows never affect camera grading. Avoid
+                    # serializing them 106 times for every frame request.
+                    compact=[{k:v for k,v in item.items() if k!='director_quality'} for item in data['segments']]
+                    profiles=resolved_profiles(p,compact)
+                    color=dict(profiles.get(str(shot.get('clip_path') or ''),{}));color['video_light']=spec
                 if color:filters.append(_color_filter(color))
             filters.append('scale=640:-2')
             stat=source.stat()

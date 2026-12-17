@@ -1251,14 +1251,38 @@ class WizardRunner:
             # before any rendering, which is the part that actually takes time.
             job.estimated_total_seconds = _predicted_total_seconds(project, platform)
             needs_review = platform in {"reel", "youtube"} and not (platform == "reel" and is_single_source_reel(project))
+            automatic_direction = (platform == "youtube" and len(project.data.get("inputs",{}).get("videos") or []) > 1
+                                   and project.data.get("settings",{}).get("edit",{}).get("automatic_director",True))
             if needs_review:
                 review_prefetch = ReviewFramePrefetch(project)
                 def prefetch_shot(index, segment):
                     if job.cancel_event.is_set():
                         raise WizardCancelled()
                     review_prefetch.submit(index, segment)
-                edit_stage.shot_ready = prefetch_shot
+                def compact_shot(index,segment):
+                    if job.cancel_event.is_set():raise WizardCancelled()
+                    # Source measurements remain in coverage.json. A plan
+                    # must not repeat the entire analysis in every shot.
+                    segment.pop("director_quality",None)
+                edit_stage.shot_ready = compact_shot if automatic_direction else prefetch_shot
             self._run_stage(job, project, edit_stage, edit_start, edit_end - 5 if needs_review else edit_end, "Building Backstage narrative" if platform == "backstage" else t("building_edit"))
+            if automatic_direction:
+                from server.automatic_director import candidate_for_project
+                from server.camera_sync import cancellation_checks
+                from server.document_cache import write as write_document
+                job.stage = "director"
+                job.message = "Choosing expressive camera views"
+                job.tasks={};job.stage_progress=0
+                def direction_progress(percent,detail):
+                    if job.cancel_event.is_set():raise WizardCancelled()
+                    job.detail=detail;job.stage_progress=percent;job.progress_updated_at=time.time()
+                    job.progress=max(job.progress,edit_end-5+int(4*percent/100))
+                    job.tasks={"direction":{"id":"direction","label":"Choosing camera views","percent":percent,"detail":detail}}
+                with cancellation_checks(lambda: direction_progress(job.stage_progress,job.detail or "Comparing camera views")):
+                    candidate=candidate_for_project(project,direction_progress)
+                write_document(project.artifacts_dir/"edit_plan.json",candidate)
+                if review_prefetch:
+                    for index,segment in enumerate(candidate.get("segments") or []):prefetch_shot(index,segment)
             # This is deliberately after EditStage and before ExportStage: the
             # user must see a concrete reason instead of receiving a silent
             # single-camera export.
