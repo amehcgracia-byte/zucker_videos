@@ -414,6 +414,8 @@ class ExportStage(Stage):
         if (plan.get('platform') or project.data.get('settings',{}).get('wizard',{}).get('platform')) == 'youtube':
             from core.native_export_policy import omit_missing_optional, materialize_placeholders
             plan=materialize_placeholders(project,omit_missing_optional(project,plan))
+        from core.stabilization import resolved
+        plan["segments"] = [resolved(project, s) for s in plan.get("segments") or []]
         segments = _frame_normalized_segments(plan.get("segments") or [])
         if not segments:
             raise ValueError(t("missing_segments"))
@@ -4148,7 +4150,9 @@ def _segment_filtergraph(
     color_profile = dict(color_profile)
     if segment and segment.get('video_light') is not None:
         color_profile['video_light'] = segment['video_light']
-    filters = []
+    from core.stabilization import filtergraph as stabilize
+    stabilization_filter = stabilize(segment)
+    filters = [stabilization_filter] if stabilization_filter else []
     if source_filter:
         filters.append(source_filter)
     if segment and segment.get("flat_framing") and not segment.get("spherical_shot"):
@@ -4173,7 +4177,7 @@ def _segment_filtergraph(
         post_filters.extend(_text_filters(platform, duration, overlay_config))
     post_filters.extend([f"tpad=stop_mode=clone:stop_duration={1.0 / TARGET_EXPORT_FPS:.6f}", "format=yuv420p"])
     if reel_letterbox_filter:
-        pre_filters = [source_filter, filtergraph(segment["flat_framing"]) if segment and segment.get("flat_framing") and not segment.get("spherical_shot") else None, _color_filter(color_profile)]
+        pre_filters = [stabilization_filter, source_filter, filtergraph(segment["flat_framing"]) if segment and segment.get("flat_framing") and not segment.get("spherical_shot") else None, _color_filter(color_profile)]
         prefix = ",".join(item for item in pre_filters if item)
         graph = f"[0:v]{prefix + ',' if prefix else ''}{reel_letterbox_filter}[reel_letterboxed];"
         graph += f"[reel_letterboxed]{','.join(item for item in post_filters if item)}[base]"
@@ -4368,6 +4372,7 @@ def cached_segment_path(
     outro_logo: bool = False,
 ) -> Path:
     """Return the global cache path for a rendered segment recipe."""
+    from core.stabilization import identity as stabilization_identity
     source = _segment_source_info(project, segment)
     spherical_motion_recipe = _spherical_motion_cache_recipe()
     # Draft and final pixels differ only for moves that would read the original.
@@ -4376,6 +4381,7 @@ def cached_segment_path(
     recipe = stable_fingerprint(
         {
             "cache_key": source["cache_key"],
+            **stabilization_identity(segment),
             **({"flat_framing":segment["flat_framing"]} if segment.get("flat_framing") else {}),
             "source_path": source["source_path"],
             "clip_start_sec": round(float(segment.get("clip_start_sec") or 0.0), 3),
@@ -4427,9 +4433,11 @@ def _segment_cache_stamp_payload(segment: dict[str, Any]) -> dict[str, Any]:
     valid rendered segments. Pixel-affecting changes must bump one of the
     explicit recipe versions above.
     """
+    from core.stabilization import identity as stabilization_identity
     recipe = _spherical_motion_cache_recipe()
     return {
         "schema": 1,
+        **stabilization_identity(segment),
         **({"flat_framing":segment["flat_framing"]} if segment.get("flat_framing") else {}),
         "export_segment_recipe": EXPORT_SEGMENT_RECIPE_VERSION,
         "playback_speed": round(float(segment.get("playback_speed", 1.0)), 3),

@@ -16,6 +16,7 @@ import logging
 import os
 import subprocess
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -101,6 +102,18 @@ def _retimed_frame_limit(segment):
     return ["-frames:v", str(max(1, round(preview_duration(segment)*_retimed_preview_fps(segment))))]
 
 
+def _stage_sphere_size(segment):
+    if segment.get("spherical_shot") and segment.get("review_canvas") != "reel":
+        return (960, 540) if segment.get("review_full_shot") else (640, 360)
+    return PREVIEW_WIDTH, PREVIEW_HEIGHT
+
+
+def _stage_sphere_encode(segment):
+    if _stage_sphere_size(segment) != (PREVIEW_WIDTH, PREVIEW_HEIGHT):
+        return [("25" if item=="30" else item) for item in _ENCODE]
+    return _ENCODE
+
+
 def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
     from core.shot_review import _source_for
     from core.storage import cache_mtime_ns
@@ -117,6 +130,8 @@ def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
         "video_light": segment.get("video_light"), "light_settings": project.data.get("settings", {}).get("edit", {}).get("video_light"),
         "shot": segment.get("spherical_shot") or {}, "motion": segment.get("motion") or {}, "flat_framing":segment.get("flat_framing"),
     }, sort_keys=True, default=str)
+    if _stage_sphere_size(segment) != (PREVIEW_WIDTH, PREVIEW_HEIGHT):
+        identity += ":stage-sphere-hd-v1"
     speed = _review_playback_speed(segment)
     if speed != 1.0:
         flat_stage = (project.data.get("settings", {}).get("wizard", {}).get("platform") == "youtube"
@@ -132,6 +147,8 @@ def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
     # shots have different render inputs.
     if segment.get("motion_enabled") is False:
         identity += ":stationary"
+    from core.stabilization import identity as stabilization_identity
+    if stabilization_identity(segment):identity += ":deshake-v1"
     if segment.get("review_full_shot") is True:
         identity += ":full-shot-v1"
         if _flat_full_shot_window(project, segment) is not None:
@@ -279,7 +296,9 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
         render_segment = dict(segment, source_path=sphere, clip_path=sphere)
         if sphere != source:
             render_segment["projection"] = "equirect"
-        video_filter = _thumbnail_filter(render_segment, color).replace("w=360:h=202", f"w={PREVIEW_WIDTH}:h={PREVIEW_HEIGHT}")
+        width,height = _stage_sphere_size(segment)
+        video_filter = _thumbnail_filter(render_segment, color).replace(
+            "w=360:h=202:interp=lanczos", f"w={width}:h={height}:interp=linear")
         video_filter = f"{video_filter},fps={fps}"
         if speed != 1.0:
             video_filter = f"setpts=(PTS-STARTPTS)/{speed:.6f},fps={int(export.TARGET_EXPORT_FPS)},{video_filter}"
@@ -291,7 +310,8 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
         if motion and "zoompan=" in motion and not segment.get("flat_framing"):
             base = base.replace("1920:1080", "3840:2160")
         from core.flat_framing import filtergraph
-        steps = [f"setpts=(PTS-STARTPTS)/{speed:.6f}" if speed != 1.0 else None,
+        from core.stabilization import filtergraph as stabilize
+        steps = [stabilize(segment), f"setpts=(PTS-STARTPTS)/{speed:.6f}" if speed != 1.0 else None,
                  export._color_filter(color) if color else None, filtergraph(segment["flat_framing"]) if segment.get("flat_framing") else None, base, export._exact_cadence_filter(max(1, round(duration * export.TARGET_EXPORT_FPS))) if vfr else f"fps={int(export.TARGET_EXPORT_FPS)}", motion,
                  f"scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}",
                  (r"select=not(mod(n\,2)),setpts=N/(15*TB)" if vfr else f"fps={fps}")]
@@ -303,7 +323,7 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
         f"{float(segment.get('clip_start_sec') or 0.0):.3f}", f"{duration * speed:.3f}")
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                "-ss", seek, "-t", length,
-               "-i", source, "-vf", video_filter, *_ENCODE,
+               "-i", source, "-vf", video_filter, *_stage_sphere_encode(segment),
                *(["-r", str(fps), "-fps_mode", "cfr"] if vfr else []),
                *(["-frames:v", str(candidate["frame_count"])] if exact is not None else _retimed_frame_limit(segment)), str(output)]
     subprocess.run(command, check=True, capture_output=True, timeout=120)
@@ -329,14 +349,15 @@ def _render_sphere_motion(project: Project, segment: dict[str, Any], output: Pat
     color = (resolved_reel_profile(project, segment) if segment.get("review_canvas") == "reel"
              else stage_review_profile(project, segment))
     reel_graph = _reel_graph(project, segment, color) if segment.get("review_canvas") == "reel" else None
+    view_width, view_height = _stage_sphere_size(segment)
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
-               "-s", f"{PREVIEW_WIDTH}x{PREVIEW_HEIGHT}", "-r", str(fps), "-i", "pipe:0", *(["-filter_complex", reel_graph, "-map", "[v]"] if reel_graph else ["-vf", _color_filter(color)] if color else []), *_ENCODE, *_retimed_frame_limit(segment), str(output)]
+               "-s", f"{view_width}x{view_height}", "-r", str(fps), "-i", "pipe:0", *(["-filter_complex", reel_graph, "-map", "[v]"] if reel_graph else ["-vf", _color_filter(color)] if color else []), *_stage_sphere_encode(segment), *_retimed_frame_limit(segment), str(output)]
     # Decode at most PREVIEW_SPHERE_WIDTH wide: plenty for a 480 px view of a
     # narrow lens, and far cheaper to convert than the 4K/6K sphere.
-    width = min(size[0], PREVIEW_SPHERE_WIDTH)
+    width = min(size[0], (3072 if segment.get("review_full_shot") else 2048) if segment.get("review_canvas")!="reel" else PREVIEW_SPHERE_WIDTH)
     decode = (width, max(2, round(size[1] * width / size[0] / 2) * 2)) if width < size[0] else None
     run_reprojected_command(command, source, size, float(segment.get("clip_start_sec") or 0.0), frames, shot,
-                            pose_sampler=sampler, output_size=(PREVIEW_WIDTH, PREVIEW_HEIGHT), fps=fps,
+                            pose_sampler=sampler, output_size=(view_width, view_height), fps=fps,
                             decode_size=decode, playback_speed=_review_playback_speed(segment))
 
 
@@ -372,6 +393,50 @@ def render_preview(project: Project, index: int, segment: dict[str, Any]) -> Pat
     return output
 
 
+class _Priority:
+    """One bounded background unit; foreground requests jump ahead of it.
+
+    A running FFmpeg invocation finishes safely. Do not start any additional
+    background work while a foreground request is waiting or active.
+    """
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.users = 0
+        self.background_active = False
+
+    @contextmanager
+    def foreground(self):
+        with self.condition:
+            self.users += 1
+            self.condition.notify_all()
+            while self.background_active:
+                self.condition.wait()
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.users -= 1
+                self.condition.notify_all()
+
+    @contextmanager
+    def background(self, stop):
+        with self.condition:
+            while (self.users or self.background_active) and not stop.is_set():
+                self.condition.wait(timeout=.1)
+            admitted = not stop.is_set()
+            if admitted:
+                self.background_active = True
+        try:
+            yield admitted
+        finally:
+            if admitted:
+                with self.condition:
+                    self.background_active = False
+                    self.condition.notify_all()
+
+PRIORITY = _Priority()
+
+
 class _Prefetcher:
     """One background worker; previews are a convenience, never a competitor."""
 
@@ -386,7 +451,7 @@ class _Prefetcher:
         with self._lock:
             from core.shot_review import _review_segments, _review_signature
             folder = str(project.folder) + ":" + _review_signature(_review_segments(project))
-            if self._thread and self._thread.is_alive() and self._project_folder == folder:
+            if self._thread and self._thread.is_alive() and self._project_folder == folder and priority is None:
                 return
             self.stop_locked()
             self._stop = threading.Event()
@@ -423,17 +488,23 @@ class _Prefetcher:
         for indices in groups:
             if stop.is_set():
                 return
-            try:
-                render_review_thumbnails(project, indices, batch_only=True)
-            except Exception:
-                LOGGER.exception("Could not prepare review thumbnails %s", sorted(indices))
+            with PRIORITY.background(stop) as admitted:
+                if not admitted:
+                    return
+                try:
+                    render_review_thumbnails(project, indices, batch_only=True)
+                except Exception:
+                    LOGGER.exception("Could not prepare review thumbnails %s", sorted(indices))
             for index in sorted(indices):
                 if stop.is_set():
                     return
-                try:
-                    render_preview(project, index, segments[index])
-                except Exception as exc:
-                    LOGGER.info("Review preview %s not prefetched: %s", index, exc)
+                with PRIORITY.background(stop) as admitted:
+                    if not admitted:
+                        return
+                    try:
+                        render_preview(project, index, segments[index])
+                    except Exception as exc:
+                        LOGGER.info("Review preview %s not prefetched: %s", index, exc)
 
 
 

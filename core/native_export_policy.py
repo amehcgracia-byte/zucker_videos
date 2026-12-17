@@ -33,6 +33,7 @@ def optional_paths(project, segments):
 
 def optional_fallbacks(project, segments, records):
     from core.video_light import settings as light_settings
+    from core.stabilization import effective
     from core.stages.sync import load_sync_map, sync_map_is_current, SyncStage
     fillers = optional_paths(project, segments)
     if not fillers or not sync_map_is_current(project):
@@ -69,6 +70,7 @@ def optional_fallbacks(project, segments, records):
             except (KeyError, TypeError, ValueError):
                 continue
             item = {k: copy.deepcopy(shot[k]) for k in ('flat_framing', 'video_light', 'projection') if k in shot}
+            item['stabilization']=effective(project,shot)
             light=light_settings(project,shot)
             if light is not None:item['video_light']=copy.deepcopy(light)
             item.update(source=keys[path], clip_start_sec=start, duration_sec=length, master_start_sec=slot['master_start_sec'], playback_speed=1.0)

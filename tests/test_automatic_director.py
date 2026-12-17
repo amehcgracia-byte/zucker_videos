@@ -94,3 +94,30 @@ def test_visible_hand_activity_can_propose_an_instrument_detail_without_naming_i
     assert details[0]['flat_framing']['y']>.65
     assert details[0]['subject']=='performance detail'
     assert not action_details(np.full_like(frames,70))
+
+
+def test_draft_preview_keeps_saved_plan_and_musician_views_unchanged(tmp_path,monkeypatch):
+    from core.project import atomic_write_json
+    from server.api import create_app
+    import server.edit_timeline as timeline
+    import core.review_previews as previews
+    monkeypatch.setenv('ZUCKER_DATA_ROOT',str(tmp_path/'data'))
+    monkeypatch.setattr(timeline,'duration',lambda _:100)
+    p=create_project('Draft',str(tmp_path/'draft.zuckervid'))
+    video=tmp_path/'camera.mp4';video.touch()
+    p.data['inputs']['videos']=[{'path':str(video)}]
+    p.data['settings']['edit']['camera_types']={str(video):'fixed'};p.save()
+    shot={'master_start_sec':0.,'duration_sec':4.,'clip_start_sec':0.,'source_path':str(video),'clip_path':str(video)}
+    path=p.artifacts_dir/'edit_plan.json';atomic_write_json(path,{'platform':'youtube','segments':[shot]})
+    from core.stages import cut
+    monkeypatch.setattr(cut,'load_coverage',lambda _: {'sources':[]})
+    output=tmp_path/'preview.mp4';output.write_bytes(b'preview')
+    monkeypatch.setattr(previews,'render_preview',lambda *args:output)
+    client=create_app(str(p.folder),dev=True).test_client()
+    doc=client.get('/api/v1/edit/shot?index=0').json
+    saved={f:f.read_bytes() for f in (path,p.folder/'project.json')}
+    response=client.post('/api/v1/edit/shot/preview',json={'project_id':str(p.folder),'revision':doc['revision'],'index':0,'choice':0,'edit_component':'framing','movement':False,'flat_framing':{'zoom':1.8,'x':.4,'y':.4},'remember_musician':'Piano'})
+    assert response.status_code==200,response.json
+    assert all(f.read_bytes()==content for f,content in saved.items())
+    assert not (p.artifacts_dir/'show_decisions.jsonl').exists()
+    assert client.get('/api/v1/edit/shot?index=0').json['revision']==doc['revision']

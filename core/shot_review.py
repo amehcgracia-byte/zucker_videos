@@ -91,6 +91,8 @@ def _review_segment(project: Project, segment: dict[str, Any]) -> dict[str, Any]
     plan has been rebuilt.  The card label and its image must then use the same
     current source of truth, rather than silently trusting the old plan pose.
     """
+    from core.stabilization import resolved
+    segment = resolved(project, segment)
     shot = segment.get("spherical_shot") or {}
     shot_type = str(shot.get("shot_id") or shot.get("type") or "")
     source_path = str(segment.get("source_path") or segment.get("spherical_source_path") or segment.get("clip_path") or "").strip()
@@ -1094,7 +1096,7 @@ def _alternative_filler(project: Project, coverage: dict[str, Any], segment: dic
         return None
     replacement = {**segment, **_filler_plan_segment(choice, master_start, master_start + duration,
                                                      str(segment.get("title") or ""))}
-    for stale_key in ("proxy_path", "spherical_source_path", "spherical_shot", "reel_framing", "motion"):
+    for stale_key in ("proxy_path", "spherical_source_path", "spherical_shot", "reel_framing", "motion", "stabilization"):
         replacement.pop(stale_key, None)
     return replacement
 
@@ -1209,7 +1211,7 @@ def replace_slots(project: Project, rejected: list[int]) -> dict[str, Any]:
             "source": candidate.get("filename") or candidate.get("path"),
             **counts,
         })
-        new_segment = {k:v for k,v in segment.items() if not k.startswith('filler') and k not in {'motion', 'flat_framing', 'performer_view'}}
+        new_segment = {k:v for k,v in segment.items() if not k.startswith('filler') and k not in {'motion', 'flat_framing', 'performer_view', 'stabilization'}}
         new_segment['confidence'] = candidate.get('confidence', segment.get('confidence'))
         new_segment['projection'] = candidate.get('projection')
         new_segment["clip_path"] = candidate.get("path") or candidate.get("clip_path") or candidate.get("source_path")

@@ -1,6 +1,6 @@
 """Frame-aligned roll edits: a boundary moves, the programme clock stays fixed."""
 import copy, hashlib, json, math, threading
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from flask import jsonify, request
 from core.project import atomic_write_json
@@ -112,17 +112,26 @@ def validated_shot_keyframes(raw, duration, projection_preset="linear"):
     return normalize_recorded_samples(raw)
 
 
+def foreground_edit(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        from core.review_previews import PRIORITY
+        with PRIORITY.foreground():
+            return fn(*args, **kwargs)
+    return wrapped
+
 def register_edit_timeline(app,project,invalidate):
     def load(kind):
         p=project();path=document_path(p,kind)
         from server.document_cache import read
-        return p,path,read(path,mutable=request.method!='GET',shallow_segments=request.endpoint=='patch_music_shot')
+        return p,path,read(path,mutable=request.method!='GET',shallow_segments=request.endpoint in ('patch_music_shot','preview_music_shot'))
     @app.get('/api/v1/edit/timeline')
     def get_timeline():
         try:
             p,_,data=load(request.args.get('kind','show'));return jsonify(snapshot(p,request.args.get('kind','show'),data))
         except (OSError,ValueError,KeyError) as e:return jsonify(error={'message':str(e)}),400
     @app.patch('/api/v1/edit/timeline')
+    @foreground_edit
     def change_timeline():
         body=request.get_json(silent=True) or {};kind=body.get('kind','show')
         try:
@@ -143,9 +152,7 @@ def register_edit_timeline(app,project,invalidate):
                 return jsonify(snapshot(p,kind,data))
         except (OSError,ValueError,KeyError,TypeError,IndexError) as e:return jsonify(error={'message':str(e)}),400
 
-    def music_choices(p,data,index):
-        from core.shot_review import _review_candidate_pool,_candidate_covers_slot
-        from core.stages.cut import load_coverage
+    def current_music_shot(p,data,index):
         s=data['segments'][index];platform=data.get('platform') or p.data.get('settings',{}).get('wizard',{}).get('platform') or 'reel'
         if platform == 'reel':
             from core.stages.edit import registered_video_sources, recover_legacy_reel_identities
@@ -154,9 +161,17 @@ def register_edit_timeline(app,project,invalidate):
                 current={'platform':'reel','segments':[copy.deepcopy(s)]}
                 recover_legacy_reel_identities(current,registered)
                 s=current['segments'][0]
+        from core.stabilization import resolved
+        return resolved(p,s),platform
+
+    def music_choices(p,data,index):
+        from core.shot_review import _review_candidate_pool,_candidate_covers_slot
+        from core.stages.cut import load_coverage
+        s,platform=current_music_shot(p,data,index)
         try:pool,_=_review_candidate_pool(load_coverage(p),data['segments'],s,platform)
         except (OSError,ValueError,KeyError):pool=[]
-        out=[dict(s)];seen={(str(s.get('clip_path')),json.dumps(s.get('spherical_shot'),sort_keys=True))}
+        from core.stabilization import resolved
+        out=[s];seen={(str(s.get('clip_path')),json.dumps(s.get('spherical_shot'),sort_keys=True))}
         for c in pool:
             if c.get('spherical_shot') and c.get('projection') not in ('equirect','raw_insv'):continue
             if c.get('spherical_shot') or c.get('projection') in ('equirect','raw_insv'):
@@ -168,16 +183,16 @@ def register_edit_timeline(app,project,invalidate):
             candidate={**s,'clip_path':path,'source_path':c.get('source_path') or path,'filename':c.get('filename') or Path(path).name,'clip_start_sec':float(s['master_start_sec'])-float(c.get('offset_sec') or 0) if platform=='youtube' else float(c.get('clip_start_sec') or 0),'clip_offset_sec':float(c.get('offset_sec') or 0)}
             from core.stages.edit import bind_segment_source
             candidate=bind_segment_source(candidate,c)
-            for key in ('proxy_path','spherical_source_path','spherical_shot','reel_framing','projection','flat_framing','stage_performers','performer_view','performer_evidence','motion','manual_view','performer_view_name','motion_enabled'):
+            for key in ('proxy_path','spherical_source_path','spherical_shot','reel_framing','projection','flat_framing','stage_performers','performer_view','performer_evidence','motion','manual_view','performer_view_name','motion_enabled','stabilization'):
                 candidate.pop(key,None)
-                if c.get(key) is not None:candidate[key]=c[key]
+                if key!='stabilization' and c.get(key) is not None:candidate[key]=c[key]
             if candidate.get('projection') in ('equirect','raw_insv') and not candidate.get('spherical_shot'):candidate['spherical_shot']={'type':'manual','yaw':0,'pitch':0,'fov':95,'projection_preset':'normal'}
             key=(path,json.dumps(candidate.get('spherical_shot'),sort_keys=True))
             if key in seen:continue
             try:
                 if candidate['clip_start_sec']<0 or candidate['clip_start_sec']+float(s['duration_sec'])>duration(candidate)+.02:continue
             except (OSError,ValueError):continue
-            seen.add(key);out.append(candidate)
+            seen.add(key);out.append(resolved(p,candidate))
         return out
     @app.post('/api/v1/settings/video-light')
     def configure_video_light():
@@ -204,11 +219,13 @@ def register_edit_timeline(app,project,invalidate):
             keys.update({str(r.get('normalized',{}).get('path')):i for i,r in enumerate(records) if r.get('normalized',{}).get('path')})
             segments=[]
             from core.video_light import settings as light_settings
+            from core.stabilization import resolved
             for raw in data.get('segments') or []:
+                raw=resolved(p,raw)
                 source=str(raw.get('source_path') or raw.get('clip_path') or '')
                 index=keys.get(source)
                 if index is None:raise ValueError('This edit contains a source without a registered original')
-                item={k:raw[k] for k in ('clip_start_sec','duration_sec','master_start_sec','playback_speed','spherical_shot','motion','motion_enabled','flat_framing','projection','manual_view','insv_fov') if k in raw}
+                item={k:raw[k] for k in ('clip_start_sec','duration_sec','master_start_sec','playback_speed','spherical_shot','motion','motion_enabled','flat_framing','projection','manual_view','insv_fov','stabilization') if k in raw}
                 item['source']=index
                 light=light_settings(p,raw)
                 if light is not None:item['video_light']=light
@@ -273,6 +290,7 @@ def register_edit_timeline(app,project,invalidate):
             return jsonify(error={'message':str(e)}),400
 
     @app.get('/api/v1/edit/shot')
+    @foreground_edit
     def get_music_shot():
         try:
             p,_,data=load('music');i=int(request.args['index'])
@@ -310,13 +328,24 @@ def register_edit_timeline(app,project,invalidate):
             segment = data['segments'][i]
             movement_active = effective_motion(segment)
             saved_views=p.data.get('settings',{}).get('edit',{}).get('saved_musician_views') or {}
-            return jsonify(saved_views=[
+            return jsonify(draft_preview=True,stabilization_supported=True,stabilization=choices[0].get('stabilization') is True,saved_views=[
                 {'name':name,'source_path':source,'spherical_shot':view.get('spherical_shot'),'flat_framing':view.get('flat_framing'),'motion_enabled':view.get('motion_enabled') is True}
                 for source,names in saved_views.items() for name,view in names.items()
-            ],performers=data['segments'][i].get('stage_performers') or [],performer_view=data['segments'][i].get('performer_view'),performer_evidence=data['segments'][i].get('performer_evidence'),playback_speed=float(data['segments'][i].get('playback_speed',1.0)),movement=movement_active,reel_contain=p.data.get('settings',{}).get('wizard',{}).get('reel_aspect')=='mix' or (p.data.get('settings',{}).get('wizard',{}).get('reel_aspect')=='mix_vertical_horizontal' and data['segments'][i].get('reel_mix_treatment')=='horizontal'),project_id=str(p.folder),revision=revision(data),platform=data.get('platform') or p.data.get('settings',{}).get('wizard',{}).get('platform'),pose=data['segments'][i].get('spherical_shot') or {},framing=data['segments'][i].get('flat_framing') or {'zoom':1,'x':.5,'y':.5},light=light_settings(p,choices[0]) or {**DEFAULT,'auto':False},choices=[{'label':label(c),'spherical':bool(c.get('spherical_shot')),'kind':camera_kind(p,c),'source_path':str(c.get('source_path') or c.get('clip_path') or ''),'pose':c.get('spherical_shot') or {},'framing':c.get('flat_framing') or {'zoom':1,'x':.5,'y':.5},'movement':effective_motion(c),'light':light_settings(p,c) or {**DEFAULT,'auto':False}} for c in choices])
+            ],performers=data['segments'][i].get('stage_performers') or [],performer_view=data['segments'][i].get('performer_view'),performer_evidence=data['segments'][i].get('performer_evidence'),playback_speed=float(data['segments'][i].get('playback_speed',1.0)),movement=movement_active,reel_contain=p.data.get('settings',{}).get('wizard',{}).get('reel_aspect')=='mix' or (p.data.get('settings',{}).get('wizard',{}).get('reel_aspect')=='mix_vertical_horizontal' and data['segments'][i].get('reel_mix_treatment')=='horizontal'),project_id=str(p.folder),revision=revision(data),platform=data.get('platform') or p.data.get('settings',{}).get('wizard',{}).get('platform'),pose=data['segments'][i].get('spherical_shot') or {},framing=data['segments'][i].get('flat_framing') or {'zoom':1,'x':.5,'y':.5},light=light_settings(p,choices[0]) or {**DEFAULT,'auto':False},choices=[{'label':label(c),'spherical':bool(c.get('spherical_shot')),'kind':camera_kind(p,c),'stabilization':c.get('stabilization') is True,'source_path':str(c.get('source_path') or c.get('clip_path') or ''),'pose':c.get('spherical_shot') or {},'framing':c.get('flat_framing') or {'zoom':1,'x':.5,'y':.5},'movement':effective_motion(c),'light':light_settings(p,c) or {**DEFAULT,'auto':False}} for c in choices])
         except (OSError,ValueError,KeyError,IndexError) as e:return jsonify(error={'message':str(e)}),400
     @app.patch('/api/v1/edit/shot')
+    @foreground_edit
     def patch_music_shot():
+        return music_shot_operation(preview=False)
+
+    @app.post('/api/v1/edit/shot/preview')
+    @foreground_edit
+    def preview_music_shot():
+        # Draft pixels follow the same validation and transformation as Save.
+        # A preview must never write project metadata or register a saved view.
+        return music_shot_operation(preview=True)
+
+    def music_shot_operation(*, preview):
         body=request.get_json(silent=True) or {}
         try:
             with LOCK:
@@ -360,6 +389,14 @@ def register_edit_timeline(app,project,invalidate):
                 # pose. Preserve the selected candidate's motion state unless
                 # the user explicitly changed the Movement checkbox.
                 s['motion_enabled']=movement
+                from core.camera_types import kind as camera_kind
+                stabilization=body.get('stabilization',s.get('stabilization',False))
+                if type(stabilization) is not bool:raise ValueError('Choose stabilization on or off')
+                if stabilization and camera_kind(p,s)!='moving':
+                    raise ValueError('Stabilization is only available for moving cameras')
+                if camera_kind(p,s)=='moving':s['stabilization']=stabilization
+                else:s.pop('stabilization',None)
+
                 if (component == 'movement' and movement
                         and not s.get('spherical_shot') and not s.get('flat_framing')):
                     motion=s.get('motion') or {}
@@ -487,11 +524,12 @@ def register_edit_timeline(app,project,invalidate):
                         'flat_framing': copy.deepcopy(s.get('flat_framing')),
                         'motion_enabled': bool(s.get('motion_enabled')),
                     }
-                    settings=p.data.setdefault('settings',{}).setdefault('edit',{})
-                    views=settings.setdefault('saved_musician_views',{})
-                    views.setdefault(source,{})[name]=remembered
-                    s['performer_view_name']=name
-                    p.save()
+                    if not preview:
+                        settings=p.data.setdefault('settings',{}).setdefault('edit',{})
+                        views=settings.setdefault('saved_musician_views',{})
+                        views.setdefault(source,{})[name]=remembered
+                        s['performer_view_name']=name
+                        p.save()
                 # Never allow a hidden helper or downstream library to mutate
                 # another saved shot. Single-shot updates are a hard invariant.
                 for j,old in enumerate(untouched_segments):
@@ -521,13 +559,48 @@ def register_edit_timeline(app,project,invalidate):
                     if evidence.get('source_identity',s.get('source_path'))!=s.get('source_path'):
                         raise ValueError('Direction evidence belongs to another source')
                     s['automatic_direction']=copy.deepcopy(evidence);s['manual_view']=False;s.pop('director_quality',None)
-                from server.document_cache import write as write_document
-                write_document(path,data)
-                record(p,'music.camera.corrected',{k:v for k,v in before.items() if k!='director_quality'} if automatic else before,s,method='automatic' if automatic else 'human',evidence={'shot':i})
-                return jsonify(snapshot(p,'music',data))
+                if not preview:
+                    from server.document_cache import write as write_document
+                    write_document(path,data)
+                    record(p,'music.camera.corrected',{k:v for k,v in before.items() if k!='director_quality'} if automatic else before,s,method='automatic' if automatic else 'human',evidence={'shot':i})
+                    return jsonify(snapshot(p,'music',data))
+                # The normal review pipeline resolves landmarks, layout,
+                # continuity and light. Do the same on the in-memory plan.
+                # Snapshot project settings so concurrent UI changes cannot
+                # alter this draft while it renders outside the edit lock.
+                from core.project import Project
+                from core.shot_review import _review_segment
+                from core.shot_continuity import continuous_views
+                from core.video_light import settings as review_light
+                draft_project=Project(p.folder,copy.deepcopy(p.data))
+                platform=data.get('platform') or p.data.get('settings',{}).get('wizard',{}).get('platform')
+                if platform not in ('youtube','reel'):
+                    raise ValueError('Draft preview is limited to Stage and Reel')
+                segments=[_review_segment(draft_project,v) for v in data['segments']]
+                if platform=='reel':
+                    for v in segments:
+                        v['review_canvas']='reel'
+                        v['review_layout']=draft_project.data.get('settings',{}).get('wizard',{}).get('reel_aspect','9:16')
+                draft=continuous_views(segments,preserve_authored=platform=='youtube')[i]
+                light=review_light(draft_project,draft)
+                if light is not None:draft['video_light']=light
+                if not 0<float(draft['duration_sec'])<=30:
+                    raise ValueError('Full-shot draft preview is limited to 30 seconds')
+                draft['review_full_shot']=True
+            # Cache keys include the exact authored crop, movement, source,
+            # timing and audio. No temporary edit-plan rewrite.
+            from core.review_previews import render_preview
+            from flask import send_file
+            import subprocess
+            try:
+                result=render_preview(draft_project,i,draft)
+            except (OSError,RuntimeError,ValueError,subprocess.SubprocessError):
+                return jsonify(error={'message':'Could not render this draft preview'}),500
+            return send_file(result,mimetype='video/mp4',conditional=True)
         except (OSError,ValueError,KeyError,TypeError,IndexError) as e:return jsonify(error={'message':str(e)}),400
 
     @app.get('/api/v1/edit/shot/frame')
+    @foreground_edit
     def music_shot_frame():
         import subprocess,io
         from flask import send_file
@@ -537,7 +610,7 @@ def register_edit_timeline(app,project,invalidate):
             if request.args.get('revision')!=revision(data):return jsonify(error={'message':'Reopen this camera shot'}),409
             i=int(request.args['index']);choice=int(request.args.get('choice',0))
             if i<0 or choice<0:raise ValueError('Choose a camera shot')
-            shot=music_choices(p,data,i)[choice]
+            shot=current_music_shot(p,data,i)[0] if choice==0 else music_choices(p,data,i)[choice]
             from core.shot_review import _source_for, _spherical_analysis_source
             source=Path(_spherical_analysis_source(p,shot) if shot.get('spherical_shot') else _source_for(shot))
             at=float(shot.get('clip_start_sec') or 0)+float(shot['duration_sec'])/2
@@ -557,13 +630,16 @@ def register_edit_timeline(app,project,invalidate):
                     profiles=resolved_profiles(p,compact)
                     color=dict(profiles.get(str(shot.get('clip_path') or ''),{}));color['video_light']=spec
                 if color:filters.append(_color_filter(color))
-            filters.append('scale=640:-2')
+            # A 640px equirectangular image leaves only ~169 pixels for a
+            # 95-degree field of view. Preserve the available panorama detail.
+            width=3072 if shot.get('spherical_shot') else 960
+            filters.append(f"scale=w='min(iw,{width})':h=-2:flags=lanczos")
             stat=source.stat()
             key=hashlib.sha256(json.dumps([str(source),stat.st_size,stat.st_mtime_ns,at,filters]).encode()).hexdigest()
             target=p.cache_dir/'camera_frames'/f'{key}.jpg'
             with _FRAME_LOCKS[int(key[:8],16)%len(_FRAME_LOCKS)]:
                 if not target.is_file():
-                    image=subprocess.check_output([f,'-v' ,'error','-nostdin','-ss',str(at),'-i',str(source),'-frames:v','1','-vf',','.join(filters),'-f','image2pipe','-vcodec','mjpeg','-threads','1','-'],timeout=30)
+                    image=subprocess.check_output([f,'-v' ,'error','-nostdin','-ss',str(at),'-i',str(source),'-frames:v','1','-vf',','.join(filters),'-f','image2pipe','-vcodec','mjpeg','-q:v','3','-threads','1','-'],timeout=30)
                     target.parent.mkdir(parents=True,exist_ok=True)
                     temporary=target.with_suffix('.tmp')
                     temporary.write_bytes(image);temporary.replace(target)
