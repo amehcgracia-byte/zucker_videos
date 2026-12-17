@@ -231,11 +231,14 @@ def refine(project,plan,coverage,beats,frames,*,start_index=None,progress=lambda
         for source in coverage.get('sources') or []:
             if source.get('projection') in ('equirect','raw_insv') or not _candidate_covers_slot(source,original,'youtube'):continue
             path=identity(source);quality=director_quality_for_segment(source,start,end)
+            from core.camera_types import kind as camera_kind
+            fixed=camera_kind(project,source)=='fixed'
             group=[{'flat_framing':{'zoom':1.,'x':.5,'y':.5},'subject':'general','evidence':'wide_context'},*library.get(path,[])]
             try:pictures=frames(source,start,end)
             except (OSError,ValueError,subprocess.SubprocessError):continue
             if not len(pictures):continue
-            group+=action_details(pictures)
+            if fixed:group+=action_details(pictures)
+            else:group=group[:1]
             for view in group:
                 visual=crop_score(pictures,view['flat_framing'])
                 options.append({'source':path,'record':source,'view':view,'visual':visual,'director_score':quality['score'],'at':start})
@@ -256,7 +259,9 @@ def refine(project,plan,coverage,beats,frames,*,start_index=None,progress=lambda
             anchor=max(anchors,key=lambda o:o['visual']['score']+(.45 if context['energy']>.55 else .10)*min(1.,o['visual']['activity']/.06))
             context['target_x']=anchor['view']['flat_framing']['x'];context['target_y']=anchor['view']['flat_framing']['y']
         context['energy_delta']=context['energy']-float(plan['segments'][max(0,index-1)].get('music_energy') or .5)
-        movement=_movement(s,view,context,movement,move_history)
+        if camera_kind(project,source)=='fixed':movement=_movement(s,view,context,movement,move_history)
+        else:
+            s['motion_enabled']=False;s['flat_framing']=dict(view['flat_framing']);movement='operator_camera'
         move_history.append(movement)
         if view['subject']=='general':wide_time=start
         s['performer_view_name']=view['subject'];s['editorial_subject']=view['subject']
