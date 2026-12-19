@@ -752,6 +752,17 @@ def _reel_promo_plan_pass(
     )
     slot_duration = (end - start) / duration_slots
     boundaries = [start + slot_duration * index for index in range(duration_slots + 1)]
+    # Snap internal boundaries to measured beats without changing the slot count.
+    if beats.get("tempo"):
+        measured = sorted({float(b) for b in beats.get("beats_sec", []) if start < float(b) < end})
+        for i in range(1, duration_slots):
+            target = boundaries[i]
+            lower = boundaries[i - 1] + slot_duration * 0.5
+            upper = boundaries[i + 1] - slot_duration * 0.5
+            eligible = [b for b in measured if lower <= b <= upper and abs(b - target) <= slot_duration * 0.35]
+            if eligible:
+                boundaries[i] = min(eligible, key=lambda b: abs(b - target))
+
 
     landmarks = migrate_spherical_landmarks(settings.get("spherical_landmarks") or {})
     spherical_shots = _available_spherical_shots(landmarks, sweep_enabled=False)
