@@ -73,7 +73,11 @@ PROMPTS: dict[str, dict[str, list[str]]] = {
     },
 }
 CONTRAST_ATTRIBUTES = ("rain", "fire")
-CLASS_ATTRIBUTES = ("time", "place", "shot")
+from core.push_visual_labels import PUSH_VISUAL_PROMPTS
+
+PROMPTS["push_visual"] = PUSH_VISUAL_PROMPTS
+
+CLASS_ATTRIBUTES = ("time", "place", "shot", "push_visual")
 
 
 def _bundle_root() -> Path:

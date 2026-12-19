@@ -76,7 +76,7 @@ TARGET_EXPORT_TIMESCALE = 30_000
 # against the filter's instance name ("v360@sphere"), NOT the bare "@id" suffix.
 # Targeting just "sphere" silently matches nothing, freezing all 360 motion.
 SPHERE_V360_LABEL = "v360@sphere"
-EXPORT_SEGMENT_RECIPE_VERSION = 27  # exact normalized flat CFR30 seek; never reuse legacy rendered segments
+EXPORT_SEGMENT_RECIPE_VERSION = 28  # exact normalized flat CFR30 seek; never reuse legacy rendered segments
 # v17 adds byte-level and full-shot attestation to segment sidecars.  A file
 # with a copied/reused sidecar is no longer accepted if its bytes or authored
 # motion fields differ from the current render.
@@ -4184,6 +4184,21 @@ def _segment_filtergraph(
         cx = max(0.0, min(1.0, float(center.get("x") or 0.5)))
         cy = max(0.0, min(1.0, float(center.get("y") or 0.5)))
         base_filter = f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:x='(iw-ow)*{cx:.4f}':y='(ih-oh)*{cy:.4f}',setsar=1,format=yuv420p"
+    # Preserve portrait detail before animated reframing.
+    if (
+        platform == "reel"
+        and not reel_letterbox_filter
+        and motion_filter
+        and "zoompan=" in motion_filter
+        and not (segment or {}).get("flat_framing")
+        and not (segment or {}).get("spherical_shot")
+    ):
+        base_filter = base_filter.replace(
+            "1080:1920", "2160:3840"
+        )
+        motion_filter = motion_filter.removeprefix(
+            "scale=2160:3840:flags=lanczos,"
+        )
     post_filters = [_exact_cadence_filter(frame_count) if frame_count else _constant_cadence_filter(), motion_filter]
     if intro_fade:
         post_filters.append(f"fade=t=in:st=0:d={CONTENT_FADE_DURATION:.3f}")
@@ -5057,15 +5072,23 @@ def _color_filter(color_profile: dict[str, Any]) -> str:
     blue = max(-0.12, min(0.12, float(color_profile.get("blue_balance") or 0.0)))
     # Keep chroma changes deliberately small; the profile is a bridge between
     # cameras, not a replacement for the recorded look.
-    base = (
-        f"eq=brightness={brightness:.4f}:saturation={saturation:.4f},"
-        f"colorbalance=rs={red:.4f}:gs={-red * 0.35:.4f}:bs={-blue:.4f}:"
-        f"rm={red:.4f}:gm={-red * 0.35:.4f}:bm={-blue:.4f}"
-    )
+    # Avoid unnecessary pixel conversions for neutral corrections.
+    filters = []
+    if abs(brightness) >= 0.00005 or abs(saturation - 1.0) >= 0.00005:
+        filters.append(
+            f"eq=brightness={brightness:.4f}:saturation={saturation:.4f}"
+        )
+    if abs(red) >= 0.00005 or abs(blue) >= 0.00005:
+        filters.append(
+            f"colorbalance=rs={red:.4f}:gs={-red * 0.35:.4f}:bs={-blue:.4f}:"
+            f"rm={red:.4f}:gm={-red * 0.35:.4f}:bm={-blue:.4f}"
+        )
 
     from core.video_light import filtergraph as light_filter
     light = light_filter(color_profile)
-    return base + (',' + light if light else '')
+    if light:
+        filters.append(light)
+    return ",".join(filters)
 
 
 def _warn_unused_cameras(clip_fates: list[dict[str, Any]], plan: dict[str, Any], warnings: list[str]) -> None:

@@ -20,7 +20,7 @@ from core.project import Project, atomic_write_json
 from core.normalization import global_cache_root
 from core.stages.base import stable_fingerprint
 
-SHOT_QUALITY_VERSION = 2
+SHOT_QUALITY_VERSION = 3
 STABILITY_MIN = 0.42  # below this a window counts as "camera moving"
 MOVING_MIN_SEC = 0.75  # this much movement inside one shot is visible
 SAMPLE_FPS = 2
@@ -317,6 +317,22 @@ def _retime_quality(quality: dict[str, Any], offset: float) -> dict[str, Any]:
 def _quality_from_frames(frames: list[Path | bytes], offset_sec: float) -> dict[str, Any]:
     samples: list[dict[str, Any]] = []
     previous: np.ndarray | None = None
+    from core.scene_tags import available, analyze_frames
+    visual_enabled = available()
+    visual_samples = {}
+    if visual_enabled:
+        for start in range(0, len(frames), 32):
+            indices = range(start, min(start + 32, len(frames)), 2)
+            batch = [
+                np.asarray(Image.open(
+                    io.BytesIO(frames[i]) if isinstance(frames[i], bytes)
+                    else frames[i]
+                ).convert("RGB"))
+                for i in indices
+            ]
+            tags = analyze_frames(batch)
+            for i, tag in zip(indices, tags):
+                visual_samples[i] = tag.get("push_visual", {})
     for index, frame in enumerate(frames):
         image = Image.open(io.BytesIO(frame) if isinstance(frame, bytes) else frame).convert("RGB")
         array = np.asarray(image, dtype=np.float32)
@@ -334,6 +350,7 @@ def _quality_from_frames(frames: list[Path | bytes], offset_sec: float) -> dict[
                 "sharpness": _sharpness_score(gray),
                 "exposure": _exposure_score(gray),
                 "smile_score": smile,
+                "visual": visual_samples.get(index, {}),
             }
         )
     windows = []
@@ -349,6 +366,12 @@ def _quality_from_frames(frames: list[Path | bytes], offset_sec: float) -> dict[
             "smile_score": (float(np.mean([item['smile_score'] for item in group if item['smile_score'] is not None]))
                             if sum(item['smile_score'] is not None for item in group) >= 2 else 0.),
         }
+        visual = [item["visual"] for item in group if item.get("visual")]
+        if visual:
+            for label in ("logo", "performance", "unwanted"):
+                signals["visual_" + label] = float(
+                    np.mean([item.get(label, 0.0) for item in visual])
+                )
         score, reasons = score_director_window(signals)
         clip_start = group[0]["t"]
         clip_end = group[-1]["t"] + 0.5

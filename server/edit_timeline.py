@@ -390,11 +390,17 @@ def register_edit_timeline(app,project,invalidate):
                 # the user explicitly changed the Movement checkbox.
                 s['motion_enabled']=movement
                 from core.camera_types import kind as camera_kind
-                stabilization=body.get('stabilization',s.get('stabilization',False))
-                if type(stabilization) is not bool:raise ValueError('Choose stabilization on or off')
+                # A resolved preview value is not an authored override.
+                # Preserve manual intent only for the same camera.
+                stabilization=body.get(
+                    'stabilization',
+                    before.get('stabilization') if choice == 0 else None
+                )
+                if stabilization is not None and type(stabilization) is not bool:raise ValueError('Choose stabilization on or off')
                 if stabilization and camera_kind(p,s)!='moving':
                     raise ValueError('Stabilization is only available for moving cameras')
-                if camera_kind(p,s)=='moving':s['stabilization']=stabilization
+                if camera_kind(p,s)=='moving' and stabilization is not None:
+                    s['stabilization']=stabilization
                 else:s.pop('stabilization',None)
 
                 if (component == 'movement' and movement

@@ -48,7 +48,7 @@ REEL_MAX_CUT_SEC = 2.0
 REEL_DEFAULT_CUT_TARGET_SEC = 1.75
 REEL_DEFAULT_CUTS_PER_SOURCE = 1.0
 REEL_SINGLE_SOURCE_MIX_INTERVAL_SEC = 5.0
-REEL_PLAN_VERSION = 8  # v8: subject rotation, never the same person in consecutive shots (v7: avoid unreadable stretches)
+REEL_PLAN_VERSION = 9  # v8: subject rotation, never the same person in consecutive shots (v7: avoid unreadable stretches)
 MOTION_CATALOG = CATALOG
 MOTION_WEIGHTS = {name: 1.0 for name in MOTION_CATALOG}
 # The previous 1.32x fast setting was too abrupt.  Normal is now the fastest
@@ -554,7 +554,7 @@ class _ReelSubjectRotation:
         self.previous: dict[str, Any] | None = None
         self.forced_repeats = 0
 
-    def next(self, duration: float) -> dict[str, Any]:
+    def next(self, duration: float, quality=None) -> dict[str, Any]:
         previous = self.previous
         def repeats(option) -> bool:
             # A named person never twice in a row. Wide shots ("general") may
@@ -567,14 +567,48 @@ class _ReelSubjectRotation:
             pool = self.options
             self.forced_repeats += 1
         previous_source = _source_id(previous["source"]) if previous else None
+
+        def usable_seconds(option):
+            source = option["source"]
+            windows = (source.get("director_quality") or {}).get("windows") or []
+            if not windows:
+                return max(1.0, float(source.get("duration_sec") or duration))
+            intervals = []
+            for w in windows:
+                signals = w.get("signals") or {}
+                if signals:
+                    from core.shot_quality import score_director_window
+                    score, reasons = score_director_window(signals)
+                else:
+                    score = float(w.get("score") or 0)
+                    reasons = w.get("reasons") or []
+                if score >= .46 and not reasons:
+                    a = float(w.get("clip_start_sec") or 0)
+                    b = float(w.get("clip_end_sec") or a)
+                    if b > a:
+                        intervals.append((a, b))
+            merged = []
+            for a, b in sorted(intervals):
+                if merged and a <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], b)
+                else:
+                    merged.append([a, b])
+            return max(1.0, sum(b-a for a,b in merged))
+
         def rank(option):
             source_id = _source_id(option["source"])
-            return (self.source_uses.get(source_id, 0) > 0,
-                    round(self.identity_seconds.get(option["identity"], 0.0), 6),
+            return (round(self.identity_seconds.get(option["identity"], 0.0), 6),
+                    round(self.source_uses.get(source_id, 0) / usable_seconds(option), 6),
                     source_id == previous_source,
                     self.option_uses.get(option["key"], 0),
                     self.source_uses.get(source_id, 0),
                     option["order"])
+        if quality:
+            measured = [(quality(o), o) for o in pool]
+            good = [(q, o) for q, o in measured if q is not None and q >= .46]
+            if good:
+                best = max(q for q, _ in good)
+                pool = [o for q, o in good if q >= best - .12]
         chosen = min(pool, key=rank)
         source_id = _source_id(chosen["source"])
         self.identity_seconds[chosen["identity"]] = self.identity_seconds.get(chosen["identity"], 0.0) + duration
@@ -781,7 +815,33 @@ def _reel_promo_plan_pass(
         # Every source gets a turn first; after that the person (subject) with
         # the least screen time is next, and the same person is never shown in
         # two consecutive shots, even from different cameras or 360 views.
-        option = rotation.next(seg_duration)
+        def candidate_quality(option):
+            candidate = option["source"]
+            windows = (candidate.get("director_quality") or {}).get("windows") or []
+            if not windows:
+                return None
+            identity = _source_id(candidate)
+            pos = _reel_quality_start(candidate, seg_duration, used_highlights.get(identity, []), 0.0,
+                                      damaged_by_source.get(identity, []))
+            offset = float(candidate.get("offset_sec") or 0)
+            q = director_quality_for_segment(candidate, pos + offset, pos + offset + seg_duration)
+            visual_windows = [
+                w.get("signals") or {}
+                for w in windows
+                if float(w.get("clip_start_sec") or 0) < pos + seg_duration
+                and float(w.get("clip_end_sec") or 0) > pos
+            ]
+            if any(
+                max(float(v.get("visual_logo", 0)),
+                    float(v.get("visual_unwanted", 0))) >= .85
+                and float(v.get("visual_performance", 0)) <= .10
+                for v in visual_windows
+            ):
+                return 0.0
+            if q.get("reasons") and any(r in q["reasons"] for r in ("exposure", "blur", "no face")):
+                return 0.0
+            return float(q["score"])
+        option = rotation.next(seg_duration, candidate_quality)
         source = option["source"]
         source_duration = max(seg_duration, float(source.get("duration_sec") or seg_duration))
         # Deterministic spread over each source, independent of master time.

@@ -46,7 +46,32 @@ def list_projects() -> list[dict[str, Any]]:
                 continue
             _SUMMARY_CACHE[project_json] = (stat.st_mtime_ns, stat.st_size, dict(summary))
         projects.append(summary)
-    return sorted(projects, key=lambda item: item.get("modified_at") or "", reverse=True)
+    return latest_project_versions(projects)
+
+
+def latest_project_versions(projects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Show the latest version without deleting recoverable project folders."""
+    ordered = sorted(
+        projects,
+        key=lambda item: (
+            item.get("modified_at") or "",
+            item.get("created_at") or "",
+            item.get("path") or "",
+        ),
+        reverse=True,
+    )
+    result = []
+    seen = set()
+    for project in ordered:
+        name = str(project.get("name") or "").strip()
+        # Never merge unnamed projects or distinct storage locations.
+        parent = str(Path(project["path"]).parent.resolve())
+        key = (parent, name or project["path"])
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(project)
+    return result
 
 
 def project_summary(project: Project) -> dict[str, Any]:
