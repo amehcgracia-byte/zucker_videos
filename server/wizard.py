@@ -1250,7 +1250,7 @@ class WizardRunner:
             # earliest point a grounded estimate can be made -- and it is still
             # before any rendering, which is the part that actually takes time.
             job.estimated_total_seconds = _predicted_total_seconds(project, platform)
-            needs_review = platform in {"reel", "youtube"} and not (platform == "reel" and is_single_source_reel(project))
+            needs_review = platform in {"reel", "youtube"}
             automatic_direction = (platform == "youtube" and len(project.data.get("inputs",{}).get("videos") or []) > 1
                                    and project.data.get("settings",{}).get("edit",{}).get("automatic_director",True))
             if needs_review:
@@ -1297,7 +1297,7 @@ class WizardRunner:
                 job.paper_edit_available = True
                 _write_stage_log(project, "wizard", "PAPER EDIT READY before export")
                 return
-            if platform in {"reel", "youtube"} and not (platform == "reel" and is_single_source_reel(project)):
+            if platform in {"reel", "youtube"}:
                 # Review-ready is a user-visible promise. Materialize every
                 # thumbnail first, including the authored crop/motion frame.
                 job.stage = "review_prepare"

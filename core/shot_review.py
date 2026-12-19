@@ -598,8 +598,9 @@ def _review_candidate_pool(
                 duration = 0.0
             segment_duration = max(0.1, float(segment.get("duration_sec") or 0.1))
             max_start = max(0.0, duration - segment_duration)
-            for moment_index in range(6):
-                fraction = moment_index / 5.0
+            moment_count = min(60, max(6, int(max_start / max(2.0, segment_duration)) + 1))
+            for moment_index in range(moment_count):
+                fraction = moment_index / max(1, moment_count - 1)
                 candidate = dict(source)
                 candidate["clip_start_sec"] = round(max_start * fraction, 6)
                 candidate["review_candidate_index"] = moment_index
@@ -641,7 +642,7 @@ def _candidate_reserve_path(project: Project, coverage: dict[str, Any], segments
     digest = (context or _reserve_context(project, coverage, segments, platform)).copy()
     slot = {key: segment.get(key) for key in ("master_start_sec", "duration_sec", "source_path", "projection")}
     digest.update(json.dumps(slot, sort_keys=True, default=str).encode())
-    digest.update(b', "version": 4}')
+    digest.update(b', "version": 5}')
     return project.cache_dir / "review_candidates" / f"{digest.hexdigest()[:24]}.json"
 
 

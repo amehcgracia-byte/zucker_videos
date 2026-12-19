@@ -646,6 +646,15 @@ def _reel_promo_plan_pass(
     start = float(window.get("start_sec") or 0.0)
     requested = max(20.0, min(60.0, float(wizard.get("reel_duration_sec") or 30.0)))
     duration = min(requested, float(window.get("duration_sec") or requested))
+    smart_loop = None
+    if wizard.get("smart_loop", True):
+        from core.smart_loop import select_loop_window
+        smart_loop = select_loop_window(
+            start, duration, beats
+        )
+        if smart_loop:
+            start = smart_loop["start_sec"]
+            duration = smart_loop["duration_sec"]
     end = start + duration
     sources = list(coverage.get("sources") or [])
     if not sources and coverage.get("segments"):

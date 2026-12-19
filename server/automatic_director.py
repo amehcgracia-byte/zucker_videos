@@ -255,6 +255,15 @@ def refine(project,plan,coverage,beats,frames,*,start_index=None,progress=lambda
     wide_time=next((float(s['master_start_sec']) for s in reversed(plan['segments'][:boundary]) if float((s.get('flat_framing') or {}).get('zoom',1))<=1.1),float(plan['segments'][0]['master_start_sec']))
     for index,original in enumerate(plan['segments']):
         if index<boundary:continue
+        # Preserve spherical shots authored by EditStage.
+        if (
+            original.get('projection') in ('equirect', 'raw_insv')
+            or original.get('spherical_shot')
+            or original.get('spherical_source_path')
+        ):
+            history.append(identity(original))
+            view_history.append((identity(original), framing_key(original)))
+            continue
         start=float(original['master_start_sec']);end=start+float(original['duration_sec']);context=_context(plan,beats,original)
         context['since_wide']=start-wide_time
         options=[]
