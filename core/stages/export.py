@@ -2186,7 +2186,7 @@ def _spherical_sources_to_prepare(project: Project, segments: list[dict[str, Any
     for segment in segments:
         if _spherical_shot(segment):
             info = _segment_source_info(project, segment)
-            if not _spherical_uses_original_motion(info, segment, _export_draft(project)):
+            if _spherical_source_decision(project, info, segment) == "proxy":
                 sources.setdefault(str(info.get("source_path")), (info, segment))
     return sources
 
@@ -2208,6 +2208,33 @@ def _spherical_uses_original_motion(source_info: dict[str, Any], segment: dict[s
         and (shot.get("movement") or _shot_requires_runtime_motion(shot))
         and probe.get("projection") == "equirect"
         and not probe.get("hdr") and int(probe.get("bit_depth") or 8) <= 8)
+
+
+def _spherical_source_decision(project: Project, source_info: dict[str, Any], segment: dict[str, Any]) -> str:
+    """Preserve A09, with A10 original-detail routing for final close views.
+
+    The paired measurements behind the opt-in are in A10_BLOCK03_REPORT.md.
+    Borradores and wide views keep the existing reusable export proxy.
+    """
+    shot = _spherical_shot(segment)
+    if not shot:
+        return "proxy"
+    if _spherical_uses_original_motion(source_info, segment, _export_draft(project)):
+        return "original_motion"
+    if _export_draft(project) or segment.get("director_policy") != "a10":
+        return "proxy"
+    probe = source_info.get("probe") or {}
+    if (probe.get("projection") != "equirect" or probe.get("hdr")
+            or int(probe.get("bit_depth") or 8) > 8 or source_info.get("paired_path")):
+        return "proxy"
+    # Below 80 degrees, the downscaled equirectangular cache supplies too few
+    # horizontal pixels for a 1080p portrait. A wide view has no measured
+    # perceptual advantage that warrants changing its established route.
+    fov = effective_fov(_shot_float(shot, "fov", 100.0),
+                        str(shot.get("type") or ""), shot.get("projection_preset"))
+    if fov <= 80.0 and int(probe.get("width") or 0) >= SPHERICAL_EXPORT_PROXY_WIDTH * 1.05:
+        return "original_detail"
+    return "proxy"
 
 
 def _spherical_export_source_info(
@@ -2379,8 +2406,8 @@ def _render_segment(
         safe_shot = dict(spherical_shot)
         safe_shot["runtime_motion_enabled"] = False
         render_segment["spherical_shot"] = safe_shot
-    original_motion = _spherical_uses_original_motion(base_source, segment, _export_draft(project))
-    if original_motion:
+    source_decision = _spherical_source_decision(project, base_source, segment)
+    if source_decision != "proxy":
         # Portraits retain the camera's pixels instead of magnifying the 2K cache.
         source, using_spherical_proxy = base_source, False
     else:
@@ -4408,6 +4435,7 @@ def cached_segment_path(
     spherical_motion_recipe = _spherical_motion_cache_recipe()
     # Draft and final pixels differ only for moves that would read the original.
     draft_source = _export_draft(project) and _spherical_uses_original_motion(source, segment)
+    source_decision = _spherical_source_decision(project, source, segment)
     reel_aspect_mode = str(project.data.get("settings", {}).get("wizard", {}).get("reel_aspect") or "9:16")
     recipe = stable_fingerprint(
         {
@@ -4445,6 +4473,7 @@ def cached_segment_path(
             # semantics can change while the plan stays byte-for-byte equal.
             "spherical_motion_recipe": spherical_motion_recipe,
             "spherical_motion_recipe_hash": stable_fingerprint(spherical_motion_recipe),
+            **({"a10_final_source": "original_detail_v1"} if source_decision == "original_detail" else {}),
             **({"draft_motion_source": f"proxy-{SPHERICAL_EXPORT_PROXY_VERSION}"} if draft_source else {}),
         }
     )[:24]

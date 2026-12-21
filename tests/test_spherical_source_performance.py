@@ -71,3 +71,31 @@ def test_preparation_skips_unused_proxy_and_deduplicates_needed_source(tmp_path,
     static = {'source_path': '/static.mp4', 'spherical_shot': {'runtime_motion_enabled': False}}
     sources = export._spherical_sources_to_prepare(Project(tmp_path, {}), [moving, moving, static, static])
     assert list(sources) == ['/static.mp4']
+
+
+def test_a10_final_close_view_uses_original_but_draft_and_a09_use_proxy(tmp_path):
+    project = Project(tmp_path, {"settings": {"export": {"draft": False}}})
+    info = {"source_path": "/original/sphere.mp4", "probe": {
+        "projection": "equirect", "width": 4320, "height": 2160,
+        "bit_depth": 8, "hdr": False}}
+    close = {"director_policy": "a10", "spherical_shot": {
+        "type": "singer", "fov": 70, "runtime_motion_enabled": False}}
+    wide = {"director_policy": "a10", "spherical_shot": {
+        "type": "full_stage", "fov": 170, "projection_preset": "ultrawide",
+        "runtime_motion_enabled": False}}
+    assert export._spherical_source_decision(project, info, close) == "original_detail"
+    assert export._spherical_source_decision(project, info, wide) == "proxy"
+    assert export._spherical_source_decision(project, info, {**close, "director_policy": "a09"}) == "proxy"
+    project.data["settings"]["export"]["draft"] = True
+    assert export._spherical_source_decision(project, info, close) == "proxy"
+
+
+def test_a10_detail_policy_never_uses_unsupported_original(tmp_path):
+    project = Project(tmp_path, {"settings": {"export": {"draft": False}}})
+    close = {"director_policy": "a10", "spherical_shot": {
+        "type": "singer", "fov": 70, "runtime_motion_enabled": False}}
+    for probe in ({"projection": "raw_insv", "width": 4320},
+                  {"projection": "equirect", "width": 2560},
+                  {"projection": "equirect", "width": 4320, "hdr": True},
+                  {"projection": "equirect", "width": 4320, "bit_depth": 10}):
+        assert export._spherical_source_decision(project, {"probe": probe}, close) == "proxy"

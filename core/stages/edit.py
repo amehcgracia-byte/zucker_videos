@@ -27,6 +27,7 @@ from core.shot_quality import DIRECTOR_SCORE_THRESHOLD, SHOT_QUALITY_VERSION, an
 from core.stages.base import ProgressCallback, ProgressDetail, Stage, artifact_path, stable_fingerprint, write_artifact_json
 from core.stages.cut import _clip_master_ranges, load_coverage
 from core import stage_sequence_a10
+from core import geometry_a10
 
 
 LOGGER = logging.getLogger(__name__)
@@ -1383,6 +1384,8 @@ def _youtube_multicam_plan(
         chosen_stats["chosen_segments"] += 1
         chosen_stats["chosen_seconds"] += segment_end - segment_start
         segment = _segment_from_source(source, segment_start, segment_end, window.get("title") or t("full_video"), platform=platform)
+        if a10_enabled:
+            segment["director_policy"] = "a10"
         # Persist the music decision beside every shot so the edit is
         # explainable and downstream render/audit code cannot silently discard
         # the pacing choice that produced this cut.
@@ -1526,6 +1529,21 @@ def _youtube_multicam_plan(
             segment["fixed_camera_zoom_policy"] = "gentle_subject_motion_sufficient_coverage" if alternative_camera_ids else "safe_subject_motion_low_coverage"
             fixed_rear_motion_index += 1
         _apply_operator_avoidance(segment, source, operator_samples_cache)
+        if a10_enabled:
+            probe = source.get("probe") or segment.get("probe") or {}
+            if segment.get("spherical_shot"):
+                segment["geometry_validation"] = geometry_a10.inspect_spherical(segment)
+            else:
+                # Only detector boxes actually used for this automatic fixed
+                # camera move can constrain its composition. Unknown subjects
+                # remain unknown; manual views are never rewritten.
+                verified_box = subject_box if fixed_rear_motion and _flat_motion_camera(source) and not segment.get("filler") else None
+                segment, segment["geometry_validation"] = geometry_a10.repair_auto_flat(
+                    segment, source_width=int(probe.get("width") or 1920),
+                    source_height=int(probe.get("height") or 1080),
+                    margin=edit_settings.get("geometry_margin", geometry_a10.DEFAULT_MARGIN),
+                    subject_box=verified_box,
+                )
         previous_framing = _framing_descriptor(source, segment)
         if _source_role(source) == "360" and segment.get("spherical_shot"):
             previous_spherical_yaw = float(segment["spherical_shot"].get("yaw") or 0.0) % 360.0
@@ -1584,6 +1602,13 @@ def _youtube_multicam_plan(
 
     from core.shot_continuity import continuous_views
     segments = continuous_views(segments)
+    if a10_enabled:
+        for segment, trace in zip(segments, decision_trace):
+            trace["movement"] = stage_sequence_a10._public({
+                "motion_enabled": bool(segment.get("motion_enabled")),
+                "motion": segment.get("motion") or {},
+                "spherical_shot": segment.get("spherical_shot") or {},
+            })
     _validate_motion_segments(segments)
     warnings = list(coverage.get("warnings") or [])
     if gaps:

@@ -304,6 +304,14 @@ def refine(project,plan,coverage,beats,frames,*,start_index=None,progress=lambda
         if camera_kind(project,source)=='fixed':movement=_movement(s,view,context,movement,move_history)
         else:
             s['motion_enabled']=False;s['flat_framing']=dict(view['flat_framing']);movement='operator_camera'
+        if plan.get('director_policy') == 'a10' or original.get('director_policy') == 'a10':
+            from core.geometry_a10 import repair_auto_flat
+            probe=source.get('probe') or {}
+            s,s['geometry_validation']=repair_auto_flat(
+                s,source_width=int(probe.get('width') or 1920),
+                source_height=int(probe.get('height') or 1080))
+            if s['geometry_validation']['action'] != 'none':
+                movement=(s.get('motion') or {}).get('movement') or movement
         move_history.append(movement)
         if view['subject']=='general':wide_time=start
         s['performer_view_name']=view['subject'];s['editorial_subject']=view['subject']

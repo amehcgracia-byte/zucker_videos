@@ -42,6 +42,18 @@ def test_draft_shares_cache_for_segments_rendered_identically(project_and_segmen
     assert _key(project, segment, True) == _key(project, segment, False)
 
 
+def test_a10_original_detail_has_distinct_cache_from_a09_and_draft(project_and_segment):
+    project, segment = project_and_segment
+    project.data["inputs"]["videos"][0]["probe"]["width"] = 4320
+    close = {**segment, "director_policy": "a10", "spherical_shot": {
+        "type": "singer", "fov": 70, "runtime_motion_enabled": False}}
+    a10_final = _key(project, close, False)
+    a10_draft = _key(project, close, True)
+    a09_final = _key(project, {**close, "director_policy": "a09"}, False)
+    assert a10_final != a10_draft
+    assert a10_draft == a09_final
+
+
 def test_draft_moves_read_the_export_proxy_instead_of_the_original(project_and_segment):
     project, segment = project_and_segment
     move = {**segment, "spherical_shot": MOVE}

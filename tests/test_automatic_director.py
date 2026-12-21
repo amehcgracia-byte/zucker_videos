@@ -63,6 +63,24 @@ def test_tail_only_keeps_every_human_edit_and_timing_and_disambiguates_sources(t
     assert shots==baseline
 
 
+def test_a10_refinement_checks_geometry_after_replacing_flat_view(tmp_path, monkeypatch):
+    monkeypatch.setenv('ZUCKER_DATA_ROOT', str(tmp_path/'data'))
+    p=create_project('A10 geometry', str(tmp_path/'geometry.zuckervid'))
+    path=str(tmp_path/'camera.mp4');open(path,'wb').write(b'video')
+    p.data['inputs']['videos']=[{'path':path,'probe':{'width':1920,'height':1080}}]
+    p.data['settings']['edit']['camera_types']={path:'fixed'}
+    sources=[{'path':path,'source_path':path,'confidence':10,'duration_sec':30,
+              'offset_sec':0,'probe':{'width':1920,'height':1080}}]
+    shots=[{'master_start_sec':i*4.,'duration_sec':4.,'clip_start_sec':i*4.,
+            'source_path':path,'clip_path':path} for i in range(3)]
+    frames=np.random.default_rng(17).integers(40,210,(3,90,160,3),dtype=np.uint8)
+    plan=refine(p,{'platform':'youtube','director_policy':'a10','segments':shots},
+                {'sources':sources},{},lambda *args:frames,start_index=0)
+    assert len(plan['segments'])==3
+    assert all(s['geometry_validation']['safe'] for s in plan['segments'])
+    assert [(s['master_start_sec'],s['duration_sec']) for s in plan['segments']]==[(s['master_start_sec'],s['duration_sec']) for s in shots]
+
+
 def test_better_visual_evidence_wins_over_diversity_when_other_view_is_unusable():
     from server.automatic_director import choose
     options=[{'source':p,'visual':{'score':score,'activity':0},'view':{'flat_framing':{},'subject':'general'},'at':10} for p,score in [('good',.9),('bad',.1)]]
