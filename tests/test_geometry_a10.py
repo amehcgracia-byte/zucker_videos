@@ -1,4 +1,23 @@
-from core.geometry_a10 import _base_rect, inspect_flat, inspect_spherical, repair_auto_flat
+from core.geometry_a10 import (_base_rect, concert_perspective_risk, inspect_flat,
+                               inspect_spherical, repair_auto_flat, soften_auto_concert_pose)
+
+
+def test_auto_concert_pose_avoids_demonstrated_steep_ultrawide_combination():
+    steep = {"type": "drummer", "subject": "drummer", "yaw": 260.9,
+             "pitch": -45, "fov": 170, "projection_preset": "ultrawide"}
+    stage = {"type": "full_stage", "yaw": 193.7, "pitch": -24,
+             "fov": 170, "projection_preset": "ultrawide"}
+    right = {"type": "right", "yaw": 214.5, "pitch": -15.9,
+             "fov": 70, "projection_preset": "linear"}
+    assert concert_perspective_risk(steep)
+    assert not concert_perspective_risk(stage)
+    assert not concert_perspective_risk(right)
+    replacement, reason = soften_auto_concert_pose(steep)
+    assert replacement is not steep and reason == "reduced_automatic_perspective"
+    assert (replacement["type"], replacement["fov"], replacement["pitch"]) == ("drummer", 140, -30)
+    assert steep["pitch"] == -45  # Saved landmark is not rewritten.
+    assert soften_auto_concert_pose(steep, musical_subject="drummer") == (steep, "musical_evidence")
+    assert soften_auto_concert_pose(right) == (right, "none")
 
 
 def test_four_by_three_framing_clamps_before_export_aspect_crop():

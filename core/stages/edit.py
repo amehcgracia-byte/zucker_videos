@@ -1474,6 +1474,17 @@ def _youtube_multicam_plan(
                     recent_types=recent_spherical_types,
                     selection_seed=f"{variation_seed}:{segment_index}",
                 )
+                if a10_enabled:
+                    adjusted_shot, guard_reason = geometry_a10.soften_auto_concert_pose(
+                        shot, musical_subject=musical_subject or "")
+                    if guard_reason == "reduced_automatic_perspective":
+                        segment["spherical_auto_guard"] = {
+                            "reason": guard_reason,
+                            "landmark_type": str((shot or {}).get("type") or ""),
+                            "original_fov": float((shot or {}).get("fov") or 0),
+                            "original_pitch": float((shot or {}).get("pitch") or 0),
+                        }
+                        shot = adjusted_shot
                 # Always attach a shot with motion, even with no configured landmarks
                 # (shot=None) — a 360 segment must never fall back to a frozen,
                 # motionless equirect passthrough.
@@ -1584,6 +1595,7 @@ def _youtube_multicam_plan(
                 source_start, source_start + segment_end - segment_start,
                 {"motion_enabled": bool(segment.get("motion_enabled")),
                  "motion": segment.get("motion") or {},
+                 "spherical_auto_guard": segment.get("spherical_auto_guard") or {},
                  "spherical_shot": {key: value for key, value in (segment.get("spherical_shot") or {}).items()
                                     if key not in {"source_path", "recorded_path"}}}, a10_config)
             if segment.get("filler"):
@@ -1607,6 +1619,7 @@ def _youtube_multicam_plan(
             trace["movement"] = stage_sequence_a10._public({
                 "motion_enabled": bool(segment.get("motion_enabled")),
                 "motion": segment.get("motion") or {},
+                "spherical_auto_guard": segment.get("spherical_auto_guard") or {},
                 "spherical_shot": segment.get("spherical_shot") or {},
             })
     _validate_motion_segments(segments)

@@ -701,6 +701,29 @@ def test_youtube_plan_avoids_consecutive_identical_spherical_shots():
     assert consecutive_same_type == 0, f"Found {consecutive_same_type} consecutive identical spherical shot pairs"
 
 
+def test_a10_softens_only_automatic_steep_ultrawide_pose_without_changing_cut():
+    coverage = {"platform": "youtube", "window": {"start_sec": 0.0, "duration_sec": 24.0},
+                "sources": [{"path": "/tmp/360.mp4", "projection": "equirect",
+                             "offset_sec": 0.0, "duration_sec": 24.0, "confidence": 8.0}]}
+    beats = {"bars_sec": [float(t) for t in range(0, 25, 2)], "sections_sec": []}
+    landmarks = {"singer": {"yaw": 164.0, "pitch": -18.3, "fov": 70.0},
+                 "drummer": {"yaw": 260.9, "pitch": -45.0, "fov": 170.0,
+                             "projection_preset": "ultrawide"}}
+    settings = {"spherical_landmarks": landmarks, "edit": {"director_policy": "a10"}}
+    a10 = _youtube_multicam_plan(coverage, beats, settings)
+    settings["edit"]["director_policy"] = "a09"
+    a09 = _youtube_multicam_plan(coverage, beats, settings)
+    assert [(s["master_start_sec"], s["duration_sec"], s["source_path"]) for s in a10["segments"]] == [
+        (s["master_start_sec"], s["duration_sec"], s["source_path"]) for s in a09["segments"]]
+    softened = [s for s in a10["segments"] if s.get("spherical_auto_guard")]
+    assert softened
+    assert all((s["spherical_shot"]["type"], s["spherical_shot"]["fov"],
+                s["spherical_shot"]["pitch"]) == ("drummer", 140.0, -30.0) for s in softened)
+    assert any(s["spherical_shot"]["type"] == "drummer" and
+               s["spherical_shot"]["fov"] == 170.0 for s in a09["segments"])
+    assert landmarks["drummer"]["fov"] == 170.0
+
+
 def test_spherical_landmark_map_allows_missing_entries_without_crash():
     base = [{"clip_path": "/tmp/360.mp4", "source_path": "/tmp/360.mp4", "clip_start_sec": 0, "master_start_sec": 0, "duration_sec": 10, "projection": "equirect"}]
 

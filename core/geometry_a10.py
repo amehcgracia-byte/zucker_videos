@@ -8,6 +8,8 @@ from typing import Any
 VERSION = "a10-geometry-1"
 DEFAULT_MARGIN = 0.01
 MAX_AUTO_MOTION_ZOOM = 1.38
+CONCERT_WIDE_FOV_DEG = 150.0
+CONCERT_WIDE_PITCH_DEG = 35.0
 
 
 def _finite(value: Any, default: float) -> float:
@@ -198,3 +200,32 @@ def inspect_spherical(segment: dict[str, Any], *, fps: int = 30) -> dict[str, An
             "sampled_frames": count + 1, "coverage": coverage,
             "min_fov": round(min_fov, 4) if math.isfinite(min_fov) else None,
             "max_fov": round(max_fov, 4)}
+
+
+def concert_perspective_risk(shot: dict[str, Any], *, wide_fov: float = CONCERT_WIDE_FOV_DEG,
+                             wide_pitch: float = CONCERT_WIDE_PITCH_DEG) -> bool:
+    """Flag the demonstrated steep, ultrawide automatic concert composition.
+
+    This is a view-selection warning, not a claim that the authored pose is
+    geometrically invalid. Ordinary wide stage views and narrow close-ups are
+    not rejected by pitch alone.
+    """
+    if not shot or shot.get("type") in {"recorded_move", "planet"}:
+        return False
+    from core.spherical_view import effective_fov
+    fov = effective_fov(_finite(shot.get("fov"), 95.0), str(shot.get("type") or ""),
+                        shot.get("projection_preset"))
+    return bool(fov > wide_fov and abs(_finite(shot.get("pitch"), 0.0)) > wide_pitch)
+
+
+def soften_auto_concert_pose(chosen: dict[str, Any] | None, *,
+                             musical_subject: str = "") -> tuple[dict[str, Any] | None, str]:
+    """Reduce only a demonstrated high-risk automatic view, never its landmark."""
+    if not chosen or not concert_perspective_risk(chosen):
+        return chosen, "none"
+    if musical_subject and str(chosen.get("subject") or chosen.get("type") or "") == musical_subject:
+        return chosen, "musical_evidence"
+    adjusted = dict(chosen)
+    adjusted["fov"] = min(_finite(chosen.get("fov"), 140.0), 140.0)
+    adjusted["pitch"] = max(-30.0, min(30.0, _finite(chosen.get("pitch"), 0.0)))
+    return adjusted, "reduced_automatic_perspective"
