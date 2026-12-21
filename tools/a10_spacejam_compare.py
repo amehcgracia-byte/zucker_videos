@@ -133,6 +133,7 @@ def compare(project_path: Path, plan_path: Path):
             raise AssertionError("source moment reused in distinct shots")
     result = {"mode": "metadata_replay_neutral_quality_not_full_stage_replan",
               "limitations": ["A09 export omitted per-window quality and music evidence",
+                              "resolved physical-camera role targets were not exported; replay uses 50% spherical and splits 50% equally across three flat sources",
                               "A10 360 poses reuse A09 recipes in order; no new visual analysis",
                               "flat compositions have no measured position/scale; image-level repeats unknown"],
               "a09": metrics(reference), "a10": metrics(replay),
