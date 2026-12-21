@@ -1235,6 +1235,20 @@ def _youtube_multicam_plan(
                         bar_times.insert(next_index, segment_end)
                 segment = _filler_plan_segment(filler, segment_start, segment_end, window.get("title") or t("full_video"))
                 segment["variation_seed"] = variation_seed
+                if a10_enabled:
+                    filler_start = float(segment.get("clip_start_sec") or 0.0)
+                    decision_trace.append({
+                        "schema": 1, "director_version": stage_sequence_a10.VERSION,
+                        "configuration": a10_config, "shot_id": f"stage-{segment_index:04d}",
+                        "sequence_id": f"phrase-{sum(t <= segment_start for t in section_times):03d}",
+                        "target_interval_sec": [round(segment_start, 6), round(segment_end, 6)],
+                        "source": {"id": stage_sequence_a10.source_key(segment),
+                                   "camera_id": str(segment.get("camera_id") or "filler"),
+                                   "camera_type": "filler",
+                                   "interval_sec": [round(filler_start, 6), round(filler_start + segment_end - segment_start, 6)]},
+                        "candidates": [], "selection_reason": "authored_filler_or_coverage_gap",
+                        "movement": {},
+                    })
                 segments.append(segment)
                 if filler.get("user_selected"):
                     last_cutaway_end = segment_end
@@ -1554,6 +1568,13 @@ def _youtube_multicam_plan(
                  "motion": segment.get("motion") or {},
                  "spherical_shot": {key: value for key, value in (segment.get("spherical_shot") or {}).items()
                                     if key not in {"source_path", "recorded_path"}}}, a10_config)
+            if segment.get("filler"):
+                filler_start = float(segment.get("clip_start_sec") or 0.0)
+                trace["source"] = {"id": stage_sequence_a10.source_key(segment),
+                                   "camera_id": str(segment.get("camera_id") or "filler"),
+                                   "camera_type": "filler",
+                                   "interval_sec": [round(filler_start, 6), round(filler_start + segment_end - segment_start, 6)]}
+                trace["selection_reason"] = "non_music_filler_override"
             decision_trace.append(trace)
         segments.append(segment)
         if shot_ready:
