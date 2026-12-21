@@ -26,6 +26,7 @@ from core.spherical_view import effective_fov, effective_pitch, effective_projec
 from core.shot_quality import DIRECTOR_SCORE_THRESHOLD, SHOT_QUALITY_VERSION, analyze_handheld_director_quality, director_quality_for_segment
 from core.stages.base import ProgressCallback, ProgressDetail, Stage, artifact_path, stable_fingerprint, write_artifact_json
 from core.stages.cut import _clip_master_ranges, load_coverage
+from core import stage_sequence_a10
 
 
 LOGGER = logging.getLogger(__name__)
@@ -1091,6 +1092,10 @@ def _youtube_multicam_plan(
     selection_stats = _selection_stats_template(sources, start, end)
     project_settings = settings or {}
     edit_settings = project_settings.get("edit") if "edit" in project_settings else project_settings
+    a10_enabled = platform == "youtube" and str(edit_settings.get("director_policy") or "a10") == "a10"
+    a10_config = stage_sequence_a10.configuration(edit_settings) if a10_enabled else {}
+    decision_trace: list[dict[str, Any]] = []
+    sequence_history: list[dict[str, Any]] = []
     subject_assignments = edit_settings.get("camera_subjects") or {}
     sources = [dict(source) for source in sources]
     for source in sources:
@@ -1271,17 +1276,66 @@ def _youtube_multicam_plan(
             forced_alternatives = {camera_id for camera_id in available_camera_ids if camera_id != previous_camera}
         # C: try ranked candidates until we find one whose framing differs from previous,
         # preventing consecutive identical shots from the same source.
-        source = _choose_source_avoiding_identical_framing(
-            available, previous_source, previous_framing, usage_counts, selection_stats, role_weights,
-            segment_start, segment_end, segment_index, spherical_landmarks, use_recorded_360, recorded_moves or [],
-            forced_alternatives=forced_alternatives,
-            camera_target_weights=camera_target_weights,
-            allocation_window_seconds=max(1.0, end - start),
-            allocation_segment_seconds=max(1.0 / EDIT_FPS, segment_end - segment_start),
-            variation_seed=variation_seed,
-            prefer_battery_camera=segment_end >= end - 0.001,
-            preferred_camera_ids=_preferred_highlight_camera_ids(available, coverage, segment_start, segment_end),
-        )
+        a10_rows = []
+        if a10_enabled:
+            def a10_option(item: dict[str, Any], shot_start: float, shot_end: float) -> dict[str, Any]:
+                role = _source_role(item)
+                source_segment = _segment_from_source(item, shot_start, shot_end, "", platform=platform)
+                source_start = float(source_segment.get("clip_start_sec") or 0.0)
+                predicted = _predict_framing(item, shot_start, shot_end, segment_index,
+                                             spherical_landmarks, use_recorded_360, recorded_moves or [])
+                composition: dict[str, Any] = {"view": str(predicted.get("shot") or predicted.get("type") or ""),
+                                               "visual_hash": str(item.get("composition_hash") or "")}
+                if role == "360":
+                    pose = next((pose for pose in _available_spherical_shots(spherical_landmarks)
+                                 if str(pose.get("type") or "") == composition["view"]), None)
+                    if pose:
+                        composition.update(x=(float(pose.get("yaw") or 0.0) % 360.0) / 360.0,
+                                           y=(float(pose.get("pitch") or 0.0) + 90.0) / 180.0,
+                                           scale=95.0 / max(1.0, float(pose.get("fov") or 95.0)))
+                else:
+                    box = subject_box_for_window(item.get("reel_framing") or {}, source_start, shot_end - shot_start)
+                    if box:
+                        composition.update(x=(float(box["x1"]) + float(box["x2"])) / 2.0,
+                                           y=(float(box["y1"]) + float(box["y2"])) / 2.0,
+                                           scale=1.0 / max(0.01, float(box["x2"]) - float(box["x1"])))
+                return {
+                    "source_id": stage_sequence_a10.source_key(item),
+                    "camera_id": _camera_id(item), "camera_type": role,
+                    "source_start_sec": source_start,
+                    "source_end_sec": source_start + shot_end - shot_start,
+                    "quality": director_quality_for_segment(item, shot_start, shot_end)["score"],
+                    "composition": composition,
+                    "movement_continues": bool(sequence_history
+                                               and sequence_history[-1]["source_id"] == stage_sequence_a10.source_key(item)
+                                               and abs(float(sequence_history[-1].get("source_end_sec") or 0) - source_start) < .04
+                                               and sequence_history[-1]["composition"]["view"] == composition["view"]),
+                }
+            eligible = [item for item in available if camera_target_weights.get(_camera_id(item), 1.0) > 0] or available
+            options = [a10_option(item, segment_start, segment_end) for item in eligible]
+            next_start = segment_end
+            next_end = min(end, float(bar_times[min(next_index + 1, len(bar_times) - 1)]))
+            next_available = _covering_sources(sources, next_start, next_end, platform=platform) if next_end > next_start else []
+            future_options = [a10_option(item, next_start, next_end) for item in next_available]
+            camera_seconds = {camera: sum(float((selection_stats.get(_source_id(item)) or {}).get("chosen_seconds") or 0.0)
+                                          for item in sources if _camera_id(item) == camera)
+                              for camera in camera_target_weights}
+            selected_option, a10_rows = stage_sequence_a10.choose(
+                options, sequence_history, camera_seconds, camera_target_weights,
+                segment_start, segment_end - segment_start, a10_config, future_options)
+            source = next(item for item in eligible if stage_sequence_a10.source_key(item) == selected_option["source_id"])
+        else:
+            source = _choose_source_avoiding_identical_framing(
+                available, previous_source, previous_framing, usage_counts, selection_stats, role_weights,
+                segment_start, segment_end, segment_index, spherical_landmarks, use_recorded_360, recorded_moves or [],
+                forced_alternatives=forced_alternatives,
+                camera_target_weights=camera_target_weights,
+                allocation_window_seconds=max(1.0, end - start),
+                allocation_segment_seconds=max(1.0 / EDIT_FPS, segment_end - segment_start),
+                variation_seed=variation_seed,
+                prefer_battery_camera=segment_end >= end - 0.001,
+                preferred_camera_ids=_preferred_highlight_camera_ids(available, coverage, segment_start, segment_end),
+            )
         # Keep the same authored 360 camera as the preview/editor when it is
         # available for this interval; otherwise the normal camera scorer applies.
         if preferred_spherical_source:
@@ -1478,6 +1532,29 @@ def _youtube_multicam_plan(
             apply_performers(segment, source['stage_performers'], index,
                              performer_histories.setdefault(identity, []), edit_settings.get('instrument_activity'))
             performer_indices[identity] = index + 1
+        if a10_enabled and a10_rows:
+            option = next(row["candidate"] for row in a10_rows
+                          if row["candidate"]["source_id"] == stage_sequence_a10.source_key(source))
+            option = {**option, "target_start_sec": segment_start,
+                      "composition": {**option["composition"],
+                                      "view": str((segment.get("spherical_shot") or {}).get("type") or option["composition"]["view"])}}
+            if segment.get("spherical_shot"):
+                actual_shot = segment["spherical_shot"]
+                option["composition"].update(x=(float(actual_shot.get("yaw") or 0.0) % 360.0) / 360.0,
+                                             y=(float(actual_shot.get("pitch") or 0.0) + 90.0) / 180.0,
+                                             scale=95.0 / max(1.0, float(actual_shot.get("fov") or 95.0)))
+            sequence_history.append(option)
+            source_start = float(segment.get("clip_start_sec") or 0.0)
+            trace = stage_sequence_a10.trace_record(
+                f"stage-{segment_index:04d}",
+                f"phrase-{sum(t <= segment_start for t in section_times):03d}",
+                segment_start, segment_end, a10_rows, option,
+                source_start, source_start + segment_end - segment_start,
+                {"motion_enabled": bool(segment.get("motion_enabled")),
+                 "motion": segment.get("motion") or {},
+                 "spherical_shot": {key: value for key, value in (segment.get("spherical_shot") or {}).items()
+                                    if key not in {"source_path", "recorded_path"}}}, a10_config)
+            decision_trace.append(trace)
         segments.append(segment)
         if shot_ready:
             shot_ready(len(segments) - 1, segment)
@@ -1546,6 +1623,9 @@ def _youtube_multicam_plan(
             if isinstance(data, dict)
         },
         "spherical_recording_usage": _spherical_recording_usage(segments, spherical_mode, recorded_moves),
+        "director_policy": "a10" if a10_enabled else "a09",
+        "decision_trace": decision_trace,
+        "decision_trace_digest": stage_sequence_a10.trace_digest(decision_trace) if a10_enabled else "",
         "segments": segments,
     }
 

@@ -178,7 +178,7 @@ def test_youtube_plan_switches_camera_when_another_source_covers_the_cut():
     }
     beats = {"bars_sec": [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0], "sections_sec": []}
 
-    plan = _youtube_multicam_plan(coverage, beats)
+    plan = _youtube_multicam_plan(coverage, beats, {"edit": {"director_policy": "a09"}})
 
     names = [segment["filename"] for segment in plan["segments"]]
     assert names
@@ -280,7 +280,7 @@ def test_youtube_plan_role_weights_bias_eligible_camera_share():
     }
     beats = {"bars_sec": [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0], "sections_sec": []}
 
-    plan = _youtube_multicam_plan(coverage, beats)
+    plan = _youtube_multicam_plan(coverage, beats, {"edit": {"director_policy": "a09"}})
 
     usage = plan["camera_usage"]
     assert usage["360.mp4"] >= usage["sony.mp4"] >= usage["iphone.mov"]
@@ -308,7 +308,7 @@ def test_youtube_plan_hard_limits_same_camera_to_two_cuts_when_alternative_exist
     }
     beats = {"bars_sec": list(range(0, 37, 2)), "sections_sec": []}
 
-    plan = _youtube_multicam_plan(coverage, beats)
+    plan = _youtube_multicam_plan(coverage, beats, {"edit": {"director_policy": "a09"}})
 
     runs = []
     for segment in plan["segments"]:
