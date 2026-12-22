@@ -732,7 +732,7 @@ def _reel_promo_plan_pass(
         segments = []
         for index in range(interval_count):
             segment_duration = interval_duration if index < interval_count - 1 else duration - interval_duration * index
-            segments.append({
+            segment = {
                 "title": window.get("title") or t("full_video"),
                 "clip_path": source.get("path") or source.get("clip_path"),
                 "source_path": source.get("source_path") or source.get("path") or source.get("clip_path"),
@@ -746,7 +746,12 @@ def _reel_promo_plan_pass(
                 "source_id": _source_id(source),
                 "single_source_continuous": True,
                 "single_source_continuous_group": "single-source-reel",
-            })
+            }
+            if source.get("musician_evidence"):
+                from core.musician_evidence_a10 import push_identity_for_window
+                segment["musician_evidence"] = push_identity_for_window(source["musician_evidence"],
+                    segment["clip_start_sec"], segment["clip_start_sec"] + segment["duration_sec"])
+            segments.append(segment)
         _assign_reel_mix_treatments(segments, [source], wizard)
         return {
             "stage": "edit",
@@ -875,6 +880,10 @@ def _reel_promo_plan_pass(
             "camera_id": _camera_id(source),
                 "source_id": _source_id(source),
         }
+        if source.get("musician_evidence"):
+            from core.musician_evidence_a10 import push_identity_for_window
+            segment["musician_evidence"] = push_identity_for_window(source["musician_evidence"],
+                segment["clip_start_sec"], segment["clip_start_sec"] + segment["duration_sec"])
         role = _source_role(source)
         segment["editorial_subject"] = option["identity"]
         if role == "360":
@@ -1141,6 +1150,10 @@ def _youtube_multicam_plan(
         hold_motion = "subtle" if spherical_motion else "none"
     spherical_sweep = bool(edit_settings.get("spherical_sweep", False))
     sweep_speed = max(SPHERICAL_MIN_SWEEP_SPEED_DEG_PER_SEC, min(SPHERICAL_MAX_SWEEP_SPEED_DEG_PER_SEC, float(edit_settings.get("sweep_speed_deg_per_sec", SPHERICAL_SWEEP_SPEED_DEG_PER_SEC))))
+    a10_pose_by_view = {}
+    if a10_enabled:
+        for pose in _available_spherical_shots(spherical_landmarks):
+            a10_pose_by_view.setdefault(str(pose.get("type") or ""), pose)
     # Tempo is a deterministic pacing proxy when no intensity analysis exists.
     tempo = float(beats.get("tempo") or 110.0)
     intensity = str(beats.get("intensity") or "").lower()
@@ -1297,16 +1310,15 @@ def _youtube_multicam_plan(
                 role = _source_role(item)
                 source_segment = _segment_from_source(item, shot_start, shot_end, "", platform=platform)
                 source_start = float(source_segment.get("clip_start_sec") or 0.0)
-                from core.musician_evidence_a10 import identity_for_window
-                identity = identity_for_window(item.get("musician_evidence") or {},
-                                               source_start, source_start + shot_end - shot_start)
+                from core.musician_evidence_a10 import stage_identity_for_window
+                identity = stage_identity_for_window(item.get("musician_evidence") or {},
+                                                     source_start, source_start + shot_end - shot_start)
                 predicted = _predict_framing(item, shot_start, shot_end, segment_index,
                                              spherical_landmarks, use_recorded_360, recorded_moves or [])
                 composition: dict[str, Any] = {"view": str(predicted.get("shot") or predicted.get("type") or ""),
                                                "visual_hash": str(item.get("composition_hash") or "")}
                 if role == "360":
-                    pose = next((pose for pose in _available_spherical_shots(spherical_landmarks)
-                                 if str(pose.get("type") or "") == composition["view"]), None)
+                    pose = a10_pose_by_view.get(composition["view"])
                     if pose:
                         composition.update(x=(float(pose.get("yaw") or 0.0) % 360.0) / 360.0,
                                            y=(float(pose.get("pitch") or 0.0) + 90.0) / 180.0,
@@ -1325,6 +1337,7 @@ def _youtube_multicam_plan(
                     "quality": director_quality_for_segment(item, shot_start, shot_end)["score"],
                     "identity_id": identity["identity_id"],
                     "identity_confidence": identity["confidence"],
+                    "identity_reason": identity["reason"],
                     "composition": composition,
                     "movement_continues": bool(sequence_history
                                                and sequence_history[-1]["source_id"] == stage_sequence_a10.source_key(item)

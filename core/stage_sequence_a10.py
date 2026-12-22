@@ -10,7 +10,7 @@ import json
 import math
 from typing import Any
 
-VERSION = "a10-stage-block04-2"
+VERSION = "a10-stage-block04b-1"
 DEFAULTS = {
     "quality_weight": 1.0,
     "quota_weight": 0.32,
@@ -92,12 +92,15 @@ def _hash_similarity(left: str, right: str) -> float | None:
 
 
 def composition_similarity(left: dict[str, Any], right: dict[str, Any]) -> float:
-    a, b = _composition(left), _composition(right)
-    visual = _hash_similarity(a["visual_hash"], b["visual_hash"])
+    left_raw = left.get("composition") or {}
+    right_raw = right.get("composition") or {}
+    visual = _hash_similarity(str(left_raw.get("visual_hash") or ""),
+                              str(right_raw.get("visual_hash") or ""))
     if visual is not None:
         return visual
     if left.get("camera_type") != right.get("camera_type"):
         return 0.0
+    a, b = _composition(left), _composition(right)
     if a["subject_id"] and b["subject_id"] and a["subject_id"] != b["subject_id"]:
         return 0.0
     if a["view"] and b["view"] and a["view"] != b["view"]:
@@ -143,28 +146,27 @@ def score_candidate(candidate: dict[str, Any], history: list[dict[str, Any]],
     components["continuation"] = round(0.035 if history and history[-1].get("source_id") == candidate.get("source_id") and candidate.get("movement_continues") else 0.0, 6)
     identity = candidate.get("identity_id")
     confidence = _numeric(candidate.get("identity_confidence"))
-    recent_same = [row for row in history[-config["history_shots"]:]
-                   if identity and row.get("identity_id") == identity
-                   and _numeric(row.get("identity_confidence")) >= 0.65]
-    if confidence >= 0.65 and recent_same and not justified:
-        components["identity_repeat"] = round(-config["identity_repeat_penalty"] * confidence *
-                                               len(recent_same) / config["history_shots"], 6)
-    else:
-        components["identity_repeat"] = 0.0
-    verified = [row for row in history if row.get("identity_id")
-                and _numeric(row.get("identity_confidence")) >= 0.65]
-    distinct = {str(row["identity_id"]) for row in verified}
-    if confidence >= 0.65 and identity and len(distinct) >= 2 and not justified:
-        known_seconds = sum(max(0.0, _numeric(row.get("source_end_sec")) -
-                                    _numeric(row.get("source_start_sec"))) for row in verified)
-        same_seconds = sum(max(0.0, _numeric(row.get("source_end_sec")) -
-                                   _numeric(row.get("source_start_sec")))
-                           for row in verified if row["identity_id"] == identity)
-        share = same_seconds / known_seconds if known_seconds >= 12.0 else 0.0
-        components["identity_dominance"] = round(-config["identity_dominance_penalty"] * confidence *
-                                                max(0.0, min(1.0, (share - 0.60) / 0.40)), 6)
-    else:
-        components["identity_dominance"] = 0.0
+    components["identity_repeat"] = 0.0
+    components["identity_dominance"] = 0.0
+    if confidence >= 0.65 and identity and not justified:
+        recent_same = [row for row in history[-config["history_shots"]:]
+                       if row.get("identity_id") == identity
+                       and _numeric(row.get("identity_confidence")) >= 0.65]
+        if recent_same:
+            components["identity_repeat"] = round(-config["identity_repeat_penalty"] * confidence *
+                                                   len(recent_same) / config["history_shots"], 6)
+        verified = [row for row in history if row.get("identity_id")
+                    and _numeric(row.get("identity_confidence")) >= 0.65]
+        distinct = {str(row["identity_id"]) for row in verified}
+        if len(distinct) >= 2:
+            known_seconds = sum(max(0.0, _numeric(row.get("source_end_sec")) -
+                                        _numeric(row.get("source_start_sec"))) for row in verified)
+            same_seconds = sum(max(0.0, _numeric(row.get("source_end_sec")) -
+                                       _numeric(row.get("source_start_sec")))
+                               for row in verified if row["identity_id"] == identity)
+            share = same_seconds / known_seconds if known_seconds >= 12.0 else 0.0
+            components["identity_dominance"] = round(-config["identity_dominance_penalty"] * confidence *
+                                                    max(0.0, min(1.0, (share - 0.60) / 0.40)), 6)
     continues_action = bool(candidate.get("visual_action_continues"))
     components["identity_continuity"] = round(config["identity_continuity_bonus"] * confidence
                                                if confidence >= 0.65 and continues_action
@@ -220,6 +222,7 @@ def trace_record(shot_id: str, sequence_id: str, target_start: float, target_end
                             "similarity": row["similarity"],
                             "identity_id": row["candidate"].get("identity_id"),
                             "identity_confidence": row["candidate"].get("identity_confidence", 0.0),
+                            "identity_reason": row["candidate"].get("identity_reason", "unknown"),
                             "reason": ("selected" if row["candidate"]["source_id"] == selected
                                        else "overridden_by_authored_preference" if row["candidate"]["source_id"] == ranked_first
                                        else "lower_sequence_score")}

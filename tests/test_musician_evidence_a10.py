@@ -3,6 +3,7 @@ from pathlib import Path
 
 from core import musician_evidence_a10 as evidence
 from core import stage_sequence_a10 as stage
+from core.stages.edit import _reel_promo_plan_pass
 
 
 def _obs():
@@ -20,8 +21,41 @@ def test_two_people_stay_distinct_and_survive_short_occlusion():
     assert rows[0]["identity_id"] is None and rows[1]["identity_id"] is None
     assert rows[2]["identity_id"] == "wide:person-001"
     assert rows[3]["identity_id"] == "wide:person-002"
+    assert rows[2]["identity_confidence"] >= .65
+    assert rows[3]["identity_confidence"] >= .65
+    assert rows[2]["box"] != rows[3]["box"]
     assert rows[4]["identity_id"] == rows[2]["identity_id"]
     assert evidence.identity_for_window({"observations": rows}, 0, 2)["reason"] == "multiple_people"
+
+
+def test_stage_rejects_unvalidated_profile_even_with_strong_local_track():
+    profile = evidence.track(_obs(), "wide")
+    assert evidence.stage_identity_for_window(profile, 1, 2)["reason"] == "profile_unvalidated"
+    profile["validated_for_stage"] = True
+    # Both people are in the frame, so Stage still avoids a forced protagonist.
+    assert evidence.stage_identity_for_window(profile, 1, 2)["reason"] == "multiple_people"
+    one = evidence.track([row for row in _obs() if row["observation_id"].startswith("a")], "wide")
+    one["validated_for_stage"] = True
+    assert evidence.stage_identity_for_window(one, 1, 2)["identity_id"] == "wide:person-001"
+    assert evidence.push_identity_for_window(one, 1, 2)["identity_id"] == "wide:person-001"
+    assert evidence.push_identity_for_window(one, 1, 2)["selection_used"] is False
+
+
+def test_push_reads_shared_profile_without_changing_its_planner():
+    profile = evidence.track([row for row in _obs() if row["observation_id"].startswith("a")], "wide")
+    source = {"path": "/authorized/original.mp4", "source_path": "/authorized/original.mp4",
+              "camera_id": "wide", "duration_sec": 20.0}
+    coverage = {"platform": "reel", "window": {"start_sec": 0, "duration_sec": 20},
+                "single_source_reel": True, "sources": [source]}
+    settings = {"wizard": {"smart_loop": False, "reel_duration_sec": 20}}
+    before = _reel_promo_plan_pass(coverage, {}, settings, None, check_damage=False)
+    coverage["sources"] = [{**source, "musician_evidence": profile}]
+    after = _reel_promo_plan_pass(coverage, {}, settings, None, check_damage=False)
+    assert after["segments"][0]["musician_evidence"]["identity_id"] == "wide:person-001"
+    assert after["segments"][0]["musician_evidence"]["selection_used"] is False
+    stripped = [{key: value for key, value in row.items() if key != "musician_evidence"}
+                for row in after["segments"]]
+    assert stripped == before["segments"]
 
 
 def test_ambiguous_crossing_stays_unknown_and_cameras_never_auto_merge():

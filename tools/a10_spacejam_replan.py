@@ -15,7 +15,8 @@ from pathlib import Path
 from core.stages.edit import _youtube_multicam_plan
 
 
-def replay(project_path: Path, a09_path: Path, policy: str = "a10") -> tuple[dict, dict]:
+def replay(project_path: Path, a09_path: Path, policy: str = "a10",
+           evidence_by_source: dict[str, dict] | None = None) -> tuple[dict, dict]:
     project = json.loads(project_path.read_text())
     a09 = json.loads(a09_path.read_text())
     original = a09["segments"]
@@ -31,7 +32,9 @@ def replay(project_path: Path, a09_path: Path, policy: str = "a10") -> tuple[dic
             continue
         row = by_path[path]
         probe = item.get("probe") or {}
-        sources.append({**item, "source_path": path, "filename": Path(path).name,
+        sources.append({**item, **({"musician_evidence": evidence_by_source[path]}
+                                  if evidence_by_source and path in evidence_by_source else {}),
+                        "source_path": path, "filename": Path(path).name,
                         "offset_sec": float(row["master_start_sec"] - row["clip_start_sec"]),
                         "duration_sec": float(probe.get("duration") or 0),
                         "projection": probe.get("projection"),

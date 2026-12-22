@@ -19,7 +19,7 @@ from core.normalization import cache_key_for_source, global_cache_root
 from core.project import atomic_write_json
 from core.stages.base import stable_fingerprint
 
-VERSION = "a10-musician-evidence-2"
+VERSION = "a10-musician-evidence-4"
 MAX_GAP_SEC = 2.0
 MAX_CENTER_DISTANCE = 0.12
 
@@ -86,7 +86,9 @@ def track(observations: list[dict[str, Any]], camera_id: str,
         counts = {key: sum(proposal[1] == key for proposal in proposals) for key in tracks}
         for index, key, distance, status in proposals:
             row = frame[index]
+            box = [float(x) for x in row["box"]]
             confidence = max(0.0, min(1.0, float(row.get("confidence", 0.0))))
+            association_confidence = 0.0
             if key and counts[key] > 1:
                 key, status = None, "ambiguous"
             if status == "new" and confidence >= 0.70:
@@ -95,7 +97,13 @@ def track(observations: list[dict[str, Any]], camera_id: str,
                 status = "new_unconfirmed"
             if key:
                 old = tracks.get(key)
-                tracks[key] = {"box": list(row["box"]), "time_sec": time_sec,
+                if status == "matched" and old is not None:
+                    overlap = _iou(box, old["box"])
+                    association_confidence = min(confidence, old["detector_confidence"]) * (.5 + .5 * overlap)
+                else:
+                    association_confidence = 0.0
+                tracks[key] = {"box": box, "time_sec": time_sec,
+                               "detector_confidence": confidence,
                                "observations": (old or {}).get("observations", 0) + 1}
                 # A single detection is not a stable identity.
                 if tracks[key]["observations"] < 2:
@@ -103,11 +111,12 @@ def track(observations: list[dict[str, Any]], camera_id: str,
             result.append({"observation_id": str(row.get("observation_id", f"{time_sec}:{index}")),
                            "time_sec": time_sec, "box": list(row["box"]),
                            "identity_id": key if status == "matched" else None,
-                           "identity_confidence": round(confidence * max(0.0, 1 - distance / MAX_CENTER_DISTANCE), 4)
+                           "identity_confidence": round(association_confidence, 4)
                            if status == "matched" else 0.0,
                            "association": status, "camera_id": camera_id})
     return {"schema": 1, "version": VERSION, "camera_id": camera_id,
             "observations": result, "cross_camera_links": [],
+            "validated_for_stage": False,
             "instrument_evidence": [], "musical_activity_evidence": []}
 
 
@@ -164,6 +173,21 @@ def identity_for_window(profile: dict[str, Any], start_sec: float, end_sec: floa
     return {"identity_id": ranked[0][0],
             "confidence": round(sum(ranked[0][1]) / len(ranked[0][1]), 4),
             "reason": "tracked_person"}
+
+
+def stage_identity_for_window(profile: dict[str, Any], start_sec: float, end_sec: float) -> dict[str, Any]:
+    """Keep Stage scoring off until a profile has independent validation."""
+    if profile.get("version") != VERSION or profile.get("validated_for_stage") is not True:
+        return {"identity_id": None, "confidence": 0.0, "reason": "profile_unvalidated"}
+    return identity_for_window(profile, start_sec, end_sec)
+
+
+def push_identity_for_window(profile: dict[str, Any], start_sec: float, end_sec: float) -> dict[str, Any]:
+    """Expose the same cached evidence to Push as provisional metadata only."""
+    if profile.get("version") != VERSION:
+        return {"identity_id": None, "confidence": 0.0, "reason": "stale_profile",
+                "selection_used": False}
+    return {**identity_for_window(profile, start_sec, end_sec), "selection_used": False}
 
 
 def instrument_event(*, instrument: str, visible_confidence: float,
