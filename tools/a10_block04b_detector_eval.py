@@ -105,8 +105,10 @@ def evaluate(frames: Path, annotations: Path):
         frame = cv2.imread(str(frames / annotated["image"]))
         if frame is None or frame.shape[:2] != (360, 640):
             raise RuntimeError(f"invalid frame {annotated['image']}")
+        preprocess_started = time.perf_counter()
         median = float(np.median(frame))
         enhanced = cv2.LUT(frame, lut) if median < 45 else frame
+        preprocess_time = time.perf_counter() - preprocess_started
         started = time.perf_counter(); baseline_raw = infer(net, frame); baseline_time = time.perf_counter() - started
         if enhanced is frame:
             gamma_raw, gamma_time = baseline_raw, 0.0
@@ -126,12 +128,15 @@ def evaluate(frames: Path, annotations: Path):
                     "lower_threshold": normalized(baseline_raw, .15),
                     "gamma": normalized(gamma_raw, .28),
                     "gamma_tiles": normalized(tiled, .28)}
+        dedup_started = time.perf_counter()
         variants["gamma_tiles_dedup"] = refined_dedup(variants["gamma_tiles"])
+        dedup_time = time.perf_counter() - dedup_started
         all_times["baseline"].append(baseline_time)
         all_times["lower_threshold"].append(baseline_time)
-        all_times["gamma"].append(baseline_time + gamma_time)
-        all_times["gamma_tiles"].append(baseline_time + gamma_time + tile_extra)
-        all_times["gamma_tiles_dedup"].append(baseline_time + gamma_time + tile_extra)
+        selected_full_time = gamma_time if enhanced is not frame else baseline_time
+        all_times["gamma"].append(preprocess_time + selected_full_time)
+        all_times["gamma_tiles"].append(preprocess_time + selected_full_time + tile_extra)
+        all_times["gamma_tiles_dedup"].append(preprocess_time + selected_full_time + tile_extra + dedup_time)
         output["rows"].append({"image": annotated["image"], "camera": annotated["camera"],
                                "median_luma": round(median, 2), "truth_people": len(annotated["people"]),
                                "truth_partial": sum(p["partial"] for p in annotated["people"]),
