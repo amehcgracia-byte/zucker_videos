@@ -6305,6 +6305,24 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
         project.save()
         return jsonify({"camera_subjects": edit["camera_subjects"]})
 
+    @app.post("/api/v1/settings/camera-musicians")
+    def api_camera_musicians() -> Response:
+        from core.camera_musicians_a10 import validate_camera_musicians
+        project = _require_project(state)
+        sources = {str(record.get("path") or "") for record in project.data.get("inputs", {}).get("videos", [])}
+        try:
+            profile = validate_camera_musicians(_json_body().get("camera_musicians"), sources)
+        except ValueError as exc:
+            return error_response("bad_request", str(exc), 400)
+        edit = project.data.setdefault("settings", {}).setdefault("edit", {})
+        if profile == edit.get("camera_musicians"):
+            return jsonify({"camera_musicians": profile})
+        if state.wizard.status().get("status") in {"running", "cancelling"}:
+            return error_response("wizard_busy", "Wait for the current edit before changing musicians", 409)
+        edit["camera_musicians"] = profile
+        project.save()
+        return jsonify({"camera_musicians": profile})
+
     @app.post("/api/v1/settings/camera-types")
     def api_camera_types():
         project = _require_project(state)

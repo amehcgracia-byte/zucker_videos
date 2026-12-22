@@ -1490,3 +1490,25 @@ def test_camera_subject_assignments_only_accept_registered_sources(tmp_path):
     assert load_project(str(folder)).data['settings']['edit']['camera_subjects'] == {source: 'drummer'}
     assert client.post('/api/v1/settings/camera-subjects', json={'camera_subjects': {'/unregistered.mp4': 'drummer'}}).status_code == 400
     assert client.post('/api/v1/settings/camera-subjects', json={'camera_subjects': {source: 'made-up'}}).status_code == 400
+
+
+def test_a10_multiple_musicians_survive_project_reopen_without_changing_legacy_subjects(tmp_path):
+    folder = tmp_path / 'musicians.zuckervid'
+    project = create_project('Musicians', str(folder))
+    source = str(tmp_path / 'stage.mp4')
+    project.data['inputs']['videos'] = [{'path': source}]
+    project.data['settings'].setdefault('edit', {})['camera_subjects'] = {source: 'general'}
+    project.save()
+    client = create_app(project_path=str(folder)).test_client()
+    profile = {'version': 1,
+               'musicians': [{'id': 'm_aaaaaaaaaaaa', 'name': 'Alex', 'instrument': 'Guitar'},
+                             {'id': 'm_bbbbbbbbbbbb', 'name': 'Sam', 'instrument': 'Drums'}],
+               'cameras': {source: ['m_aaaaaaaaaaaa', 'm_bbbbbbbbbbbb']},
+               'views': {source: {'custom_1': ['m_aaaaaaaaaaaa']}}}
+    result = client.post('/api/v1/settings/camera-musicians', json={'camera_musicians': profile})
+    assert result.status_code == 200, result.json
+    reopened = load_project(str(folder))
+    assert reopened.data['settings']['edit']['camera_musicians'] == profile
+    assert reopened.data['settings']['edit']['camera_subjects'] == {source: 'general'}
+    assert client.post('/api/v1/settings/camera-musicians', json={'camera_musicians': {
+        **profile, 'cameras': {'/unregistered.mp4': []}}}).status_code == 400

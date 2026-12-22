@@ -7,6 +7,7 @@ This module does not affect Stage scoring or request new video detections.
 from __future__ import annotations
 
 import math
+import hashlib
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,7 @@ def stage_zone(x: float | None) -> str:
 
 
 def load_or_compute_context(inputs: dict[str, Any], compute,
-                            *, cache_root: Path | None = None) -> tuple[dict[str, Any], bool]:
+                            *, cache_root: Path | None = None, project=None) -> tuple[dict[str, Any], bool]:
     """Reuse the existing versioned, locked global media-cache namespace."""
     digest = stable_fingerprint({"stage_map": VERSION, "inputs": inputs})[:32]
     path = (cache_root or global_cache_root()) / "musician_evidence" / f"stage-map-{digest}.json"
@@ -53,6 +54,11 @@ def load_or_compute_context(inputs: dict[str, Any], compute,
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if data.get("version") == VERSION and data.get("input_fingerprint") == digest:
+                if project is not None:
+                    reference = project.data.get("settings", {}).get("analysis", {}).get("a10_stage_map") or {}
+                    if reference.get("path") == str(path.resolve(strict=True)) and reference.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+                        raise ValueError("identity profile hash changed")
+                    _record_profile_reference(project, path, digest)
                 return data, True
         except (OSError, ValueError, AttributeError):
             pass
@@ -61,7 +67,24 @@ def load_or_compute_context(inputs: dict[str, Any], compute,
             raise ValueError("unvalidated stage context required")
         data["input_fingerprint"] = digest
         atomic_write_json(path, data)
+        if project is not None:
+            _record_profile_reference(project, path, digest)
         return data, False
+
+
+def _record_profile_reference(project, path: Path, fingerprint: str) -> None:
+    """Reference a small versioned cache profile in existing project metadata.
+
+    The Owner checkpoint only archives this whitelisted cache type; hydrate
+    follows project references. Do not rewrite a project on a cache hit.
+    """
+    receipt = {"version": VERSION, "input_fingerprint": fingerprint,
+               "path": str(path.resolve(strict=True)),
+               "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    analysis = project.data.setdefault("settings", {}).setdefault("analysis", {})
+    if analysis.get("a10_stage_map") != receipt:
+        analysis["a10_stage_map"] = receipt
+        project.save()
 
 
 def detection_reason(*, first_frame: bool = False, unknown_person: bool = False,
@@ -156,3 +179,22 @@ def contextual_links(observations: list[dict[str, Any]],
             "cameras": sorted(set(row["camera_id"] for row in observations)),
             "observations": mapped, "cross_camera_links": links,
             "rejections": rejected, "validated_for_stage": False}
+
+
+def with_manual_candidates(context: dict[str, Any], profile: dict[str, Any],
+                           camera_sources: dict[str, str]) -> dict[str, Any]:
+    """Annotate cached context without re-running detection or changing confidence.
+
+    Camera labels are a candidate set. A view label only narrows that set
+    when a sampled observation explicitly names the view slot. No labels are
+    interpreted as evidence that a musician is playing.
+    """
+    from core.camera_musicians_a10 import manual_candidates
+    result = {**context, "observations": []}
+    for row in context.get("observations", []):
+        source = camera_sources.get(str(row.get("camera_id")), "")
+        hint = manual_candidates(profile, source, slot=row.get("view_slot"))
+        result["observations"].append({**row, "manual_candidates": hint})
+    result["cross_camera_links"] = list(context.get("cross_camera_links", []))
+    result["validated_for_stage"] = False
+    return result

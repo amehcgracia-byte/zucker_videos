@@ -1,5 +1,6 @@
 from core.stage_map_a10 import (VERSION, contextual_links, detection_reason,
-                                load_or_compute_context, project_x, stage_zone)
+                                load_or_compute_context, project_x, stage_zone,
+                                with_manual_candidates)
 
 
 def _row(camera, time_sec, suffix, x, anchor):
@@ -54,6 +55,28 @@ def test_context_uses_versioned_existing_cache_namespace(tmp_path):
     assert altered_hit is False and len(calls) == 2
 
 
+def test_project_reference_persists_and_cached_profile_survives_reopen(tmp_path):
+    from core.project import create_project, load_project
+    folder=tmp_path/'test.zuckervid'
+    project=create_project('Test',str(folder))
+    calls=[]
+    def compute():
+        calls.append(1)
+        return {"version":VERSION,"validated_for_stage":False,"observations":[],"cross_camera_links":[]}
+    one,hit=load_or_compute_context({"source":"a","model":1},compute,cache_root=tmp_path/'Cache',project=project)
+    reopened=load_project(str(folder))
+    two,again=load_or_compute_context({"source":"a","model":1},compute,cache_root=tmp_path/'Cache',project=reopened)
+    assert (hit,again)==(False,True) and one==two and len(calls)==1
+    assert reopened.data['settings']['analysis']['a10_stage_map']['path'].endswith('.json')
+    assert len(reopened.data['settings']['analysis']['a10_stage_map']['sha256'])==64
+    # Editorial labels are a separate overlay: Stage and Push can reuse the
+    # same audiovisual profile after a name or camera-selection change.
+    reopened.data['settings'].setdefault('edit', {})['camera_musicians']={'version':1,'musicians':[],'cameras':{},'views':{}}
+    reopened.save()
+    _,shared_hit=load_or_compute_context({"source":"a","model":1},compute,cache_root=tmp_path/'Cache',project=reopened)
+    assert shared_hit is True and len(calls)==1
+
+
 def test_adaptive_policy_only_rechecks_when_evidence_changes():
     assert detection_reason(first_frame=True) == "first_frame"
     assert detection_reason(unknown_person=True) == "unknown_person"
@@ -63,3 +86,16 @@ def test_adaptive_policy_only_rechecks_when_evidence_changes():
     assert detection_reason(confidence=.64) == "low_confidence"
     assert detection_reason(seconds_since_detection=2.0) == "refresh_interval"
     assert detection_reason(confidence=.9, seconds_since_detection=1.0) is None
+
+
+def test_manual_labels_narrow_candidates_without_certifying_identity():
+    context={"observations":[{"camera_id":"sphere","view_slot":"custom_1","confidence":.72}],
+             "cross_camera_links":[],"validated_for_stage":False}
+    profile={"cameras":{"/sphere.mp4":["m_a","m_b"]},
+             "views":{"/sphere.mp4":{"custom_1":["m_b"]}}}
+    enriched=with_manual_candidates(context,profile,{"sphere":"/sphere.mp4"})
+    hint=enriched["observations"][0]["manual_candidates"]
+    assert hint["candidate_ids"]==["m_b"] and hint["evidence"]=="manual_view"
+    assert hint["identity_confidence"] is None and hint["playing"] is None
+    assert enriched["validated_for_stage"] is False
+    assert context["observations"][0]["confidence"]==.72
