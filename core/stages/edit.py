@@ -1297,6 +1297,9 @@ def _youtube_multicam_plan(
                 role = _source_role(item)
                 source_segment = _segment_from_source(item, shot_start, shot_end, "", platform=platform)
                 source_start = float(source_segment.get("clip_start_sec") or 0.0)
+                from core.musician_evidence_a10 import identity_for_window
+                identity = identity_for_window(item.get("musician_evidence") or {},
+                                               source_start, source_start + shot_end - shot_start)
                 predicted = _predict_framing(item, shot_start, shot_end, segment_index,
                                              spherical_landmarks, use_recorded_360, recorded_moves or [])
                 composition: dict[str, Any] = {"view": str(predicted.get("shot") or predicted.get("type") or ""),
@@ -1320,6 +1323,8 @@ def _youtube_multicam_plan(
                     "source_start_sec": source_start,
                     "source_end_sec": source_start + shot_end - shot_start,
                     "quality": director_quality_for_segment(item, shot_start, shot_end)["score"],
+                    "identity_id": identity["identity_id"],
+                    "identity_confidence": identity["confidence"],
                     "composition": composition,
                     "movement_continues": bool(sequence_history
                                                and sequence_history[-1]["source_id"] == stage_sequence_a10.source_key(item)

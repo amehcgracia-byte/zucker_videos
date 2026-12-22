@@ -15,7 +15,7 @@ from pathlib import Path
 from core.stages.edit import _youtube_multicam_plan
 
 
-def replay(project_path: Path, a09_path: Path) -> tuple[dict, dict]:
+def replay(project_path: Path, a09_path: Path, policy: str = "a10") -> tuple[dict, dict]:
     project = json.loads(project_path.read_text())
     a09 = json.loads(a09_path.read_text())
     original = a09["segments"]
@@ -49,13 +49,15 @@ def replay(project_path: Path, a09_path: Path) -> tuple[dict, dict]:
     bars = sorted({first, last, *(float(row["master_start_sec"]) for row in original)})
     settings = copy.deepcopy(project["settings"])
     settings["spherical_landmarks"] = landmarks
-    settings["edit"]["director_policy"] = "a10"
+    if policy not in {"a09", "a10"}:
+        raise ValueError("unknown director policy")
+    settings["edit"]["director_policy"] = policy
     coverage = {"platform": "youtube", "window": {"start_sec": first,
                 "duration_sec": last - first, "trim_end_sec": last}, "sources": sources}
     beats = {"bars_sec": bars, "sections_sec": [], "tempo": 110.0}
     began = time.perf_counter()
     plan = _youtube_multicam_plan(coverage, beats, settings)
-    meta = {"planner_wall_sec": round(time.perf_counter() - began, 3),
+    meta = {"planner_wall_sec": round(time.perf_counter() - began, 3), "policy": policy,
             "a09_shots": len(original), "a10_shots": len(plan["segments"]),
             "start_sec": first, "end_sec": last,
             "source_count": len(sources), "recovered_landmark_types": sorted(landmarks),
