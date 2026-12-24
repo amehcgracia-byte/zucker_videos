@@ -210,7 +210,8 @@ def _thumbnail_filter(segment: dict[str, Any], color_profile: dict[str, Any] | N
     if segment.get('video_light') is not None:
         color_profile['video_light'] = segment['video_light']
     from core.stages.export import _color_filter
-    correction = _color_filter(color_profile) + ',' if color_profile else ''
+    correction = _color_filter(color_profile) if color_profile else ''
+    correction = correction + ',' if correction else ''
     shot = segment.get('spherical_shot') or {}
     if not shot:
         if segment.get("flat_framing"):
