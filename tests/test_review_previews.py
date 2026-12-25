@@ -82,7 +82,7 @@ def test_moving_360_preview_uses_the_export_reprojection_and_moves(project, tmp_
     assert review_previews._native_motion(segment)
     output = review_previews.render_preview(project, 1, segment)
     info = _probe(output)
-    assert (int(info["width"]), int(info["height"])) == (review_previews.PREVIEW_WIDTH, review_previews.PREVIEW_HEIGHT)
+    assert (int(info["width"]), int(info["height"])) == (640, 360)
     assert abs(float(info["duration"]) - 1.6) < 0.2
 
 

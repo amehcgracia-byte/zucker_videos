@@ -351,7 +351,7 @@ def _render_sphere_motion(project: Project, segment: dict[str, Any], output: Pat
     reel_graph = _reel_graph(project, segment, color) if segment.get("review_canvas") == "reel" else None
     view_width, view_height = _stage_sphere_size(segment)
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
-               "-s", f"{view_width}x{view_height}", "-r", str(fps), "-i", "pipe:0", *(["-filter_complex", reel_graph, "-map", "[v]"] if reel_graph else ["-vf", _color_filter(color)] if color else []), *_stage_sphere_encode(segment), *_retimed_frame_limit(segment), str(output)]
+               "-s", f"{view_width}x{view_height}", "-r", str(fps), "-i", "pipe:0", *(["-filter_complex", reel_graph, "-map", "[v]"] if reel_graph else ["-vf", color_filter] if (color_filter := _color_filter(color) if color else "") else []), *_stage_sphere_encode(segment), *_retimed_frame_limit(segment), str(output)]
     # Decode at most PREVIEW_SPHERE_WIDTH wide: plenty for a 480 px view of a
     # narrow lens, and far cheaper to convert than the 4K/6K sphere.
     width = min(size[0], (3072 if segment.get("review_full_shot") else 2048) if segment.get("review_canvas")!="reel" else PREVIEW_SPHERE_WIDTH)
