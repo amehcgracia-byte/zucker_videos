@@ -20,7 +20,7 @@ from core.project import STAGE_NAMES, Project, file_record
 from core.stages.sync import coarse_master_match, content_identity, load_or_compute_clip_envelope, load_or_compute_master_envelope, normalized_onset_envelope, sync_clip, sync_confidence_threshold
 from core.stages.base import stable_fingerprint
 
-AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".aiff", ".aif"}
+AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".aiff", ".aif", ".m4a"}
 DEFAULT_MASTER_AUDIO_EXTENSIONS = [".mp3"]
 LOGGER = logging.getLogger(__name__)
 _ANALYSIS_LOCK = threading.RLock()
@@ -596,6 +596,22 @@ def _classify_file_uncached(path: Path) -> dict[str, Any]:
     static_video_rejection = static_rejection_reason(path)
     if static_video_rejection == "hidden or system file":
         return _item(path, "ignored", static_video_rejection, checked=False)
+    # M4A uses an MP4 container. Trust the actual streams, not its MIME
+    # label or a cover picture (attached_pic is not a moving video).
+    if suffix == ".m4a":
+        try:
+            metadata = ffprobe(str(path))
+            streams = metadata.get("streams", [])
+            audio = any(s.get("codec_type") == "audio" for s in streams)
+            video = any(s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic", 0) for s in streams)
+            duration = float(metadata.get("format", {}).get("duration") or 0)
+        except Exception:
+            return _item(path, "ignored", "unreadable M4A audio", checked=False)
+        if not audio or video or not 0 < duration < float("inf"):
+            return _item(path, "ignored", "M4A must contain audio without a moving video track", checked=False)
+        item = _item(path, "master", "audio file (verified streams)")
+        item["duration"] = duration
+        return item
     if suffix in AUDIO_EXTENSIONS:
         item = _item(path, "master", "audio file")
         item["duration"] = audio_duration(path)

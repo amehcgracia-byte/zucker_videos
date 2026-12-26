@@ -481,3 +481,26 @@ def test_duplicate_video_content_is_registered_once_with_warning(tmp_path):
 
     assert [record["path"] for record in records] == [str(first)]
     assert "ZZ24.7 01-2.mov" in warnings[0]
+
+
+def test_m4a_streams_not_filename(tmp_path, monkeypatch):
+    audio = tmp_path / "audio.m4a"
+    cover = tmp_path / "cover.m4a"
+    video = tmp_path / "video.m4a"
+    broken = tmp_path / "broken.m4a"
+    for path in (audio, cover, video, broken):
+        path.write_bytes(b"x")
+    def fake_probe(path):
+        name = __import__("pathlib").Path(path).stem
+        if name == "broken":
+            raise ValueError("bad file")
+        streams = [{"codec_type": "audio"}]
+        if name == "cover":
+            streams.append({"codec_type": "video", "disposition": {"attached_pic": 1}})
+        if name == "video":
+            streams.append({"codec_type": "video", "disposition": {"attached_pic": 0}})
+        return {"format": {"duration": "20.0"}, "streams": streams}
+    monkeypatch.setattr(inbox, "ffprobe", fake_probe)
+    result = classify_paths([str(p) for p in (audio, cover, video, broken)])
+    assert {item["filename"] for item in result["master"]} == {"audio.m4a", "cover.m4a"}
+    assert {item["filename"] for item in result["ignored"]} == {"video.m4a", "broken.m4a"}
