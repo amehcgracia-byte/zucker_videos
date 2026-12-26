@@ -5,7 +5,7 @@ from __future__ import annotations
 import bisect
 import errno
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import os
 import re
@@ -722,6 +722,35 @@ def _render_schedule(project: Project, segments: list[dict[str, Any]]) -> tuple[
     return 'longest_first',sorted(indexed,key=lambda item:float(item[1].get('duration_sec') or 0),reverse=True)
 
 
+def _heavy_camera_segment(segment):
+    projection = str(segment.get('projection') or (segment.get('probe') or {}).get('projection') or '').lower()
+    return bool(segment.get('spherical_shot') or projection in {'equirect', 'raw_insv'})
+
+
+class _ExternalRenderLanes:
+    """Parallel flat clips, one heavy 360 clip, no mixed disk contention."""
+    def __init__(self):
+        self.condition=threading.Condition()
+        self.flats=0
+        self.heavy=False
+
+    @contextmanager
+    def admit(self, heavy, aborted):
+        with self.condition:
+            while self.heavy or (heavy and self.flats):
+                if aborted.is_set():raise RuntimeError('Render cancelled while waiting for camera lane')
+                self.condition.wait(.1)
+            if aborted.is_set():raise RuntimeError('Render cancelled')
+            if heavy:self.heavy=True
+            else:self.flats+=1
+        try:yield
+        finally:
+            with self.condition:
+                if heavy:self.heavy=False
+                else:self.flats-=1
+                self.condition.notify_all()
+
+
 def _verification_overlap_enabled(project: Project) -> bool:
     """Measured pipeline; unknown or small memory retains serial checks."""
     if not project.data.get("settings", {}).get("export", {}).get("overlap_segment_verification", True):
@@ -857,18 +886,22 @@ def _render_plan(
         render_aborted = threading.Event()
         failure_lock = threading.Lock()
         first_failure: list[tuple[int, dict[str, Any], BaseException]] = []
+        lane_policy=bool(project.data.get("settings", {}).get("export", {}).get("external_mixed_policy")) and segment_workers>1
+        lanes=_ExternalRenderLanes()
         def render_worker(index: int, segment: dict[str, Any]) -> dict[str, Any]:
             if render_aborted.is_set():
                 raise RuntimeError("Segment render stopped after another segment failed")
             try:
-                return _render_segment_job(
-                    project, index, segment, len(render_segments), temp_dir, master_path,
-                    platform, video_bitrate, segment_overlay_config,
-                    color_profiles.get(str(segment.get("clip_path")), {}), verify_motion,
-                    aggregate_render_progress, progress_lock,
-                    **({"verification_submit": lambda finalize: submit_verification(index, segment, finalize)}
-                       if verification_executor is not None else {}),
-                )
+                from contextlib import nullcontext
+                with lanes.admit(_heavy_camera_segment(segment),render_aborted) if lane_policy else nullcontext():
+                    return _render_segment_job(
+                        project, index, segment, len(render_segments), temp_dir, master_path,
+                        platform, video_bitrate, segment_overlay_config,
+                        color_profiles.get(str(segment.get("clip_path")), {}), verify_motion,
+                        aggregate_render_progress, progress_lock,
+                        **({"verification_submit": lambda finalize: submit_verification(index, segment, finalize)}
+                           if verification_executor is not None else {}),
+                    )
             except BaseException as exc:
                 with failure_lock:
                     if not first_failure:
@@ -926,6 +959,11 @@ def _render_plan(
             executor = stack.enter_context(ThreadPoolExecutor(max_workers=segment_workers))
             # Original indices still determine the final edit order.
             schedule_name,scheduled = _render_schedule(project,render_segments)
+            if lane_policy:
+                # Stable partition: retain the source/time order inside each
+                # lane and the authored index for final assembly.
+                scheduled=sorted(scheduled,key=lambda pair:_heavy_camera_segment(pair[1]))
+                schedule_name += '_flat_parallel_360_serial'
             phase_times['schedule']=schedule_name
             for index, segment in scheduled:
                 future = executor.submit(render_worker, index, segment)
@@ -3611,6 +3649,37 @@ def _motion_filter(segment: dict[str, Any], platform: str, duration: float) -> s
     return None
 
 
+def _moving_camera_base_filter(platform: str, segment: dict[str, Any], motion_filter: str | None) -> str:
+    """Cover the canvas before moving, never animate a padded black border.
+
+    Leave intentional static framing, spherical shots and the separate reel
+    letterbox compositor unchanged. For differing source aspects, crop near
+    the selected performer target instead of stretching the camera image.
+    """
+    base = _base_video_filter(platform)
+    if (not motion_filter or "zoompan=" not in motion_filter
+            or platform not in {"youtube", "reel_horizontal", "reel"}
+            or segment.get("spherical_shot")
+            or ((segment.get("motion") or {}).get("movement") == "full_static"
+                and not segment.get("flat_framing"))):
+        return base
+    width, height = _target_size(platform)
+    framing = segment.get("flat_framing")
+    if not framing:
+        width, height = width * 2, height * 2
+    motion = segment.get("motion") or {}
+    def coordinate(axis):
+        try:
+            value = float(motion.get("target_" + axis, .5)) if not framing else .5
+            return max(0., min(1., value)) if math.isfinite(value) else .5
+        except (TypeError, ValueError):
+            return .5
+    x, y = coordinate("x"), coordinate("y")
+    return (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height}:x='max(0,min(iw-ow,iw*{x:.6f}-ow/2))':"
+            f"y='max(0,min(ih-oh,ih*{y:.6f}-oh/2))',setsar=1,format=yuv420p")
+
+
 def _ken_burns_filter(motion: dict[str, Any], platform: str, duration: float) -> str | None:
     # Renderer-side gate: malformed/cached recipes with more than one motion
     # family are rejected instead of silently composing zoom and pan.
@@ -3647,6 +3716,10 @@ def _ken_burns_filter(motion: dict[str, Any], platform: str, duration: float) ->
         progress = f"pow(({progress}),1.8)"
     elif motion.get("library_version"):
         progress = f"(({progress})*({progress})*(3-2*({progress})))"
+    # A pan at zoom 1 has no crop margin. Give even legacy pan-only
+    # recipes a restrained constant crop, within the existing safety ceiling.
+    if (pan_x_start != pan_x_end or pan_y_start != pan_y_end) and zoom_start == zoom_end:
+        zoom_start = zoom_end = max(1.10, zoom_start)
     zoom_expr = f"({zoom_start:.6f}+({zoom_end:.6f}-{zoom_start:.6f})*{progress})"
     if motion.get("lock_target"):
         target_x = max(0.25, min(0.75, float(motion.get("target_x", 0.5))))
@@ -3677,8 +3750,8 @@ def _ken_burns_filter(motion: dict[str, Any], platform: str, duration: float) ->
     pan_y_expr = pan_y_expr.replace("n/", "in/")
     return (
         f"scale={width * 2}:{height * 2}:flags=lanczos,"
-        f"zoompan=z='{zoom_expr}':x='(iw-iw/zoom)*{pan_x_expr}':"
-        f"y='(ih-ih/zoom)*{pan_y_expr}':d=1:s={width}x{height}:fps={TARGET_EXPORT_FPS}"
+        f"zoompan=z='{zoom_expr}':x='max(0,min(iw-iw/zoom,(iw-iw/zoom)*({pan_x_expr})))':"
+        f"y='max(0,min(ih-ih/zoom,(ih-ih/zoom)*({pan_y_expr})))':d=1:s={width}x{height}:fps={TARGET_EXPORT_FPS}"
     )
 
 
@@ -4201,31 +4274,19 @@ def _segment_filtergraph(
     if segment and segment.get("flat_framing") and not segment.get("spherical_shot"):
         from core.flat_framing import filtergraph
         filters.append(filtergraph(segment["flat_framing"], aspect_ratio=9/16 if platform=="reel" and not reel_letterbox_filter else None))
-    base_filter = _base_video_filter(platform)
-    if motion_filter and "zoompan=" in motion_filter and platform in {"youtube", "reel_horizontal"} and not (segment or {}).get("flat_framing"):
-        # Preserve native 4K detail until the animated crop; downscaling to
-        # 1080p and enlarging again made the moving cut unnecessarily soft.
-        base_filter = base_filter.replace("1920:1080", "3840:2160")
+    base_filter = _moving_camera_base_filter(platform, segment or {}, motion_filter)
     if platform == "reel" and not reel_letterbox_filter and segment and segment.get("reel_subject_center") and not segment.get("flat_framing") and not motion_filter:
         center = segment["reel_subject_center"]
         cx = max(0.0, min(1.0, float(center.get("x") or 0.5)))
         cy = max(0.0, min(1.0, float(center.get("y") or 0.5)))
         base_filter = f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:x='(iw-ow)*{cx:.4f}':y='(ih-oh)*{cy:.4f}',setsar=1,format=yuv420p"
-    # Preserve portrait detail before animated reframing.
-    if (
-        platform == "reel"
-        and not reel_letterbox_filter
-        and motion_filter
-        and "zoompan=" in motion_filter
-        and not (segment or {}).get("flat_framing")
-        and not (segment or {}).get("spherical_shot")
-    ):
-        base_filter = base_filter.replace(
-            "1080:1920", "2160:3840"
-        )
-        motion_filter = motion_filter.removeprefix(
-            "scale=2160:3840:flags=lanczos,"
-        )
+    # Both filters previously scaled the same frame to 4K. Skip the redundant
+    # upscale only when the base already covers that exact working geometry.
+    if motion_filter and not reel_letterbox_filter:
+        width, height = _target_size(platform)
+        geometry = f"{width*2}:{height*2}"
+        if base_filter.startswith(f"scale={geometry}:"):
+            motion_filter = motion_filter.removeprefix(f"scale={geometry}:flags=lanczos,")
     post_filters = [_exact_cadence_filter(frame_count) if frame_count else _constant_cadence_filter(), motion_filter]
     if intro_fade:
         post_filters.append(f"fade=t=in:st=0:d={CONTENT_FADE_DURATION:.3f}")
@@ -4580,7 +4641,7 @@ def _spherical_motion_cache_recipe() -> dict[str, Any]:
         "landmark_hold_target_sec": 8.0,
         "landmark_hold_max_sec": 12.0,
         "landmark_selection_policy": "weighted_deficit_primary_recency_penalty_yaw_tiebreak_v2",
-        "fixed_camera_motion_policy": "subject_anchored_safe_zoom_v3",
+        "fixed_camera_motion_policy": "subject_anchored_borderless_v4",
         "recorded_yaw_max_rate_deg_per_sec": 40.0,
         "short_segment_static_sec": SPHERICAL_SHORT_SEGMENT_STATIC_SEC,
         "normal_fov_min": SPHERICAL_NORMAL_FOV_MIN,

@@ -272,7 +272,10 @@ def cache_key_for_signature(source: Path, signature: dict[str, Any]) -> str:
 
 def global_cache_root() -> Path:
     """Return the app-wide media cache root."""
-    return data_root() / "Cache"
+    # Local Companion may supply an explicit isolated cache root. Its
+    # manifest is trusted by the local renderer; browsers never set this.
+    override = os.environ.get("ZUCKER_GLOBAL_CACHE")
+    return Path(override).expanduser() if override else data_root() / "Cache"
 
 
 def global_normalized_path(key: str) -> Path:

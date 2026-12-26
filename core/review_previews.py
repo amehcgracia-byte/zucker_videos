@@ -4,7 +4,7 @@ Each preview shows the planned shot as it will render: fixed cameras through
 the export's own zoom filter, 360 camera moves through the export's own
 reprojection (at 480x270, 15 fps), and 360 holds with the thumbnail framing.
 Clips are small (~100-200 KB), cached by content like the review photos, made
-on demand when a card is hovered and prefetched one at a time in the
+on demand when a card is hovered and prefetched in bounded groups in the
 background. Prefetch stops as soon as the final render starts.
 """
 
@@ -17,6 +17,7 @@ import os
 import subprocess
 import threading
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -147,6 +148,8 @@ def preview_path(project: Project, index: int, segment: dict[str, Any]) -> Path:
     # shots have different render inputs.
     if segment.get("motion_enabled") is False:
         identity += ":stationary"
+    elif not segment.get("spherical_shot") and (segment.get("motion") or segment.get("flat_framing") or segment.get("motion_enabled") is True):
+        identity += ":borderless-fixed-motion-v1"
     from core.stabilization import identity as stabilization_identity
     if stabilization_identity(segment):identity += ":deshake-v1"
     if segment.get("review_full_shot") is True:
@@ -306,9 +309,9 @@ def _render_flat(project: Project, segment: dict[str, Any], output: Path, ffmpeg
     else:
         # Fixed cameras: the export's base framing and its exact zoom/pan.
         motion = export._motion_filter(segment, "youtube", duration)
-        base = export._base_video_filter("youtube")
-        if motion and "zoompan=" in motion and not segment.get("flat_framing"):
-            base = base.replace("1920:1080", "3840:2160")
+        base = export._moving_camera_base_filter("youtube", segment, motion)
+        if motion and base.startswith("scale=3840:2160:"):
+            motion = motion.removeprefix("scale=3840:2160:flags=lanczos,")
         from core.flat_framing import filtergraph
         from core.stabilization import filtergraph as stabilize
         steps = [stabilize(segment), f"setpts=(PTS-STARTPTS)/{speed:.6f}" if speed != 1.0 else None,
@@ -438,7 +441,7 @@ PRIORITY = _Priority()
 
 
 class _Prefetcher:
-    """One background worker; previews are a convenience, never a competitor."""
+    """One bounded background batch; foreground edits retain priority."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -495,16 +498,22 @@ class _Prefetcher:
                     render_review_thumbnails(project, indices, batch_only=True)
                 except Exception:
                     LOGGER.exception("Could not prepare review thumbnails %s", sorted(indices))
-            for index in sorted(indices):
+            def render_one(index):
                 if stop.is_set():
                     return
-                with PRIORITY.background(stop) as admitted:
-                    if not admitted:
-                        return
-                    try:
-                        render_preview(project, index, segments[index])
-                    except Exception as exc:
-                        LOGGER.info("Review preview %s not prefetched: %s", index, exc)
+                try:
+                    render_preview(project, index, segments[index])
+                except Exception as exc:
+                    LOGGER.info("Review preview %s not prefetched: %s", index, exc)
+            # Flat short clips are cheap and independently cached. Limit
+            # background concurrency to three; use one for 360-heavy groups
+            # so their native reprojection does not monopolize the worker.
+            workers = 1 if any(segments[i].get("spherical_shot") for i in indices) else 3
+            with PRIORITY.background(stop) as admitted:
+                if not admitted:
+                    return
+                with ThreadPoolExecutor(max_workers=min(workers,len(indices)), thread_name_prefix="review-preview") as pool:
+                    list(pool.map(render_one, sorted(indices)))
 
 
 
