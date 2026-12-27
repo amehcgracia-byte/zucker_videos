@@ -65,6 +65,17 @@ class IngestStage(Stage):
             progress_callback(int((index - 1) / total * 25), t("checking_video", filename=Path(path).name))
             if not Path(path).exists():
                 raise ValueError(f"Missing video file: {path}")
+            if platform == "reel" and record.get("media_kind") == "photo":
+                from server.inbox import classify_file
+                item = classify_file(Path(path), allow_still=True)
+                if item.get("kind") != "photos":
+                    record["status"] = "invalid_photo"
+                    continue
+                record["probe"] = item["probe"]
+                record["normalized"] = {"path":path,"kind":"still"}
+                record.pop("status",None)
+                valid_records.append(record)
+                continue
             metadata = ffprobe(path)
             validation = validate_camera_video_metadata(metadata)
             record["probe"] = validation.summary
@@ -127,10 +138,12 @@ class IngestStage(Stage):
             else:
                 progress_callback(25, "360 equirectangular source ready — no proxy conversion needed")
         else:
-            ensure_normalized_space(project, valid_records)
-            prepare_videos(project, valid_records, progress_callback,
-                analyze_ready=platform in {"reel", "youtube", "instagram", "tiktok"}
-                    and not (platform == "reel" and len(valid_records) == 1))
+            timed_records = [r for r in valid_records if r.get("media_kind") != "photo" or platform != "reel"]
+            if timed_records:
+                ensure_normalized_space(project, timed_records)
+                prepare_videos(project, timed_records, progress_callback,
+                    analyze_ready=platform in {"reel", "youtube", "instagram", "tiktok"}
+                        and not (platform == "reel" and len(valid_records) == 1))
         progress_callback(100, "Ingest complete")
         return {}
 

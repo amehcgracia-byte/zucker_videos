@@ -21,7 +21,7 @@ LOGGER = logging.getLogger(__name__)
 REEL_DEFAULT_DURATION_SEC = 30.0
 REEL_MIN_DURATION_SEC = 20.0
 REEL_MAX_DURATION_SEC = 60.0
-COVERAGE_ALGORITHM_VERSION = 2
+COVERAGE_ALGORITHM_VERSION = 3
 
 
 class CutStage(Stage):
@@ -114,8 +114,11 @@ class CutStage(Stage):
             # duration control limits that selection when it is longer, but
             # never silently relocates it to an automatically detected energy
             # peak.
+            available_end = float(window["start_sec"]) + float(window.get("duration_sec") or 0.0)
             if float(window.get("duration_sec") or 0.0) > reel_duration:
                 window = {**window, "duration_sec": reel_duration, "trim_end_sec": float(window["start_sec"]) + reel_duration}
+            # Keep the authorized selection boundary for bounded musical-loop search.
+            window["loop_available_end_sec"] = available_end
         warnings_360: list[str] = []
         if platform == "360":
             clip = _select_360_clip(selection["clips"])
@@ -427,6 +430,14 @@ def _selectable_reel_clips(project: Project) -> dict[str, Any]:
         if str(record.get("path") or "") in fillers:
             continue
         path = str((record.get("normalized") or {}).get("path") or record.get("path") or "")
+        if record.get("media_kind") == "photo" and record.get("status") != "invalid_photo" and path and Path(path).is_file():
+            selected.append({"clip_id":record.get("path"),"path":path,
+                "source_path":str(record.get("path") or path),
+                "filename":record.get("filename") or Path(path).name,
+                "media_kind":"photo","duration_sec":0.0,
+                "probe":record.get("probe") or {}, "offset_sec":0.0})
+            diagnostics.append({"filename":Path(path).name,"media_kind":"photo","valid_video":True,"sync":"not_run","path":path})
+            continue
         if not path or not record_is_usable_camera_video(record):
             excluded.append({"filename": record.get("filename") or Path(path).name, "reason": t("not_usable_camera_video")})
             continue
@@ -546,6 +557,11 @@ def _float_or_zero(value: Any) -> float:
 def _segment_for_platform(clip: dict[str, Any], window: dict[str, Any], platform: str) -> dict[str, Any]:
     window_start = float(window["start_sec"])
     window_duration = float(window["duration_sec"])
+    if platform == "reel" and clip.get("media_kind") == "photo":
+        return {"title":window["title"],"clip_path":clip["path"],
+                "source_path":clip.get("source_path") or clip["path"],
+                "media_kind":"photo","clip_start_sec":0.0,
+                "master_start_sec":window_start,"duration_sec":window_duration,"clip_offset_sec":0.0}
     clip_offset = float(clip.get("offset_sec") or 0)
     if platform == "youtube" and clip.get("offset_ranges"):
         matching = [

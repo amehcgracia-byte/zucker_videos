@@ -726,7 +726,7 @@ class WizardRunner:
                 master_path=options.get("master_path") or None,
                 songs_path=options.get("songs_path"),
                 video_paths=options.get("video_paths") or [],
-                append_videos=False,
+                append_videos=False, allow_still=platform=="reel",
             )
             project.save()
             self._run_stage(job, project, IngestStage(), 0, 22, t("listening"))
@@ -1003,7 +1003,7 @@ class WizardRunner:
             if not _acquire_job_project_lock(job, project):
                 raise RuntimeError("This project is already running in another pipeline; reattach to the existing run")
             selected_master_path, selected_video_paths = _select_360_inputs(master_path, video_paths) if platform == "360" else (master_path, video_paths)
-            register_selected_inputs(project, master_path=selected_master_path, songs_path=songs_path, video_paths=selected_video_paths, append_videos=False)
+            register_selected_inputs(project, master_path=selected_master_path, songs_path=songs_path, video_paths=selected_video_paths, append_videos=False, allow_still=platform=="reel")
             job.input_warnings = list(project.data.get("inputs", {}).get("warnings") or [])
             _write_stage_log(project, "wizard", f"Master audio selected: {Path(master_path).name}" if master_path else "Backstage: no master audio")
             project.data["settings"]["wizard"] = {
@@ -1089,7 +1089,7 @@ class WizardRunner:
             _attach_project(job, project)
             if not _acquire_job_project_lock(job, project):
                 raise RuntimeError("This project is already running in another pipeline; reattach to the existing run")
-            register_selected_inputs(project, master_path=master_path, songs_path=songs_path, video_paths=video_paths, append_videos=False)
+            register_selected_inputs(project, master_path=master_path, songs_path=songs_path, video_paths=video_paths, append_videos=False, allow_still=platform=="reel")
             project.data.setdefault("settings", {}).setdefault("wizard", {}).update({"platform": platform, "master_path": master_path or ""})
             job.input_warnings = list(project.data.get("inputs", {}).get("warnings") or [])
             _write_stage_log(project, "wizard", f"Master audio selected: {Path(master_path).name}")

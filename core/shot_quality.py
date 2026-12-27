@@ -150,10 +150,10 @@ def director_quality_for_segment(source: dict[str, Any], master_start: float, ma
 
 def analyze_handheld_director_quality(project: Project, sources: list[dict[str, Any]], progress: QualityProgress | None = None) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
-    handheld = [source for source in sources if _source_role(source) in {"handheld", "fixed_rear"}]
+    handheld = [source for source in sources if source.get("media_kind") != "photo" and _source_role(source) in {"handheld", "fixed_rear"}]
     done = 0
     for source in sources:
-        if _source_role(source) not in {"handheld", "fixed_rear"}:
+        if source.get("media_kind") == "photo" or _source_role(source) not in {"handheld", "fixed_rear"}:
             output.append(source)
             continue
         name = str(source.get("filename") or Path(str(source.get("source_path") or source.get("path") or "")).name)

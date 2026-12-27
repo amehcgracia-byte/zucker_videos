@@ -402,6 +402,7 @@ class ExportStage(Stage):
     def run(self, project: Project, progress_callback: ProgressCallback) -> dict[str, Any]:
         """Render the wizard export with streamed ffmpeg progress."""
         project.data["_export_watchdog_events"] = []
+        project.data.pop("_export_smart_loop",None)
         project._watchdog_retry_keys = set()
         progress_callback(1, t("preparing_export"))
         # A fresh base export invalidates any private composition source.
@@ -521,6 +522,7 @@ class ExportStage(Stage):
                 project, segments, audio_path, output_path, render_platform,
                 bitrate_info["video_bitrate"], warnings, progress_callback, required_space,
                 float(plan.get("master_window_start_sec") or segments[0].get("master_start_sec") or 0.0),
+                musical_loop=plan.get("smart_loop") if platform=="reel" else None,
             )
         progress_callback(95, t("saving_result"))
         path = artifact_path(project, "export_manifest.json")
@@ -539,6 +541,7 @@ class ExportStage(Stage):
                     else "video-only edit-plan segments plus intro/outro clips; concat; one continuous final master-audio mux"
                 ),
                 "audio_source": audio_source,
+                "smart_loop": project.data.pop("_export_smart_loop", None),
                 "effective_plan_path": str(effective_plan_path),
                 "optional_omissions": plan.get('optional_omissions') or [],
                 "warnings": warnings,
@@ -666,7 +669,7 @@ def _frame_normalized_segments(segments: list[dict[str, Any]], fps: float = TARG
         frames = max(1, int(round(max(0.0, float(segment.get("duration_sec") or 0.0)) * fps)))
         duration = frames / fps
         master_start = _round_to_frame(first_master + cursor, fps)
-        clip_start = max(0.0, original_clip + (master_start - original_master))
+        clip_start = 0.0 if segment.get("media_kind")=="photo" else max(0.0, original_clip + (master_start - original_master))
         normalized.append(
             {
                 **segment,
@@ -796,7 +799,7 @@ def _render_plan(
     progress_callback: ProgressCallback,
     required_space: int | None = None,
     master_window_start: float | None = None,
-    *, _serial_resource_retry: bool = False,
+    *, _serial_resource_retry: bool = False, musical_loop: dict | None = None,
 ) -> None:
     required_space = required_space or _required_export_space_bytes(
         _plan_duration(segments) + INTRO_DURATION + OUTRO_DURATION,
@@ -1065,6 +1068,22 @@ def _render_plan(
         direct_master = None
         audio_anchor = float(master_window_start) if master_window_start is not None else float(segments[0].get("master_start_sec") or 0.0)
         audio_start, audio_delay = _audio_mux_start_and_delay(segments, first_master_start=audio_anchor) if include_bookends else (audio_anchor, 0.0)
+        mux_master = master_path
+        loop_applied = False
+        loop_duration = sum(_segment_frame_count(segment) for segment in render_segments)/TARGET_EXPORT_FPS
+        if (not include_bookends and musical_loop and musical_loop.get("method")=="musical_context_v2"
+                and abs(loop_duration-float(musical_loop["duration_sec"]))<.25
+                and abs(audio_anchor-float(musical_loop["start_sec"]))<.001):
+            from core.smart_loop import render_circular_audio
+            loop_file = temp_dir/"circular-master.wav"
+            try:
+                render_circular_audio(master_path,loop_file,ffmpeg,audio_anchor,loop_duration)
+                mux_master=str(loop_file)
+                audio_start=0.0
+                loop_applied=True
+                project.data["_export_smart_loop"]={**musical_loop,"rendered_duration_sec":loop_duration,"crossfade_sec":.025,"codec_edge_taper_sec":.002}
+            except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
+                warnings.append("Musical loop could not be rendered; original audio kept: "+str(exc))
         has_reel_overlays = platform in {"reel", "reel_horizontal"} and (overlay_config.get("reel_texts") or overlay_config.get("reel_images"))
         if not boundaries and not has_reel_overlays:
             expected_frames = sum(_segment_frame_count(segment) for segment in render_segments)
@@ -1072,12 +1091,12 @@ def _render_plan(
                 expected_frames += round((INTRO_DURATION + OUTRO_DURATION) * TARGET_EXPORT_FPS)
             expected_duration = expected_frames / TARGET_EXPORT_FPS
             direct_master = _try_direct_concat_master_audio(
-                concat_path, segment_paths, master_path, temp_dir / "direct-master.mp4",
+                concat_path, segment_paths, mux_master, temp_dir / "direct-master.mp4",
                 audio_start, expected_duration, expected_frames, video_bitrate,
                 lambda percent, detail: progress_callback(84 + int(percent * 11 / 100), detail),
                 phase_times, content_start=INTRO_DURATION if include_bookends else 0.0,
                 content_end=max(INTRO_DURATION, expected_duration - OUTRO_DURATION) if include_bookends else expected_duration,
-                audio_delay=audio_delay)
+                audio_delay=audio_delay, fade_content=not loop_applied)
         if direct_master is None:
             phase_started = time.perf_counter()
             _run_ffmpeg_progress(
@@ -1128,10 +1147,12 @@ def _render_plan(
                 real_duration = _media_duration(str(video_for_mux))
             audio_anchor = float(master_window_start) if master_window_start is not None else float(segments[0].get("master_start_sec") or 0.0)
             audio_start, audio_delay = _audio_mux_start_and_delay(segments, first_master_start=audio_anchor) if include_bookends else (audio_anchor, 0.0)
+            if loop_applied:
+                audio_start=0.0
             phase_started = time.perf_counter()
             _mux_continuous_master_audio(
                 video_for_mux,
-                master_path,
+                mux_master,
                 output_path,
                 audio_start,
                 real_duration,
@@ -1139,7 +1160,7 @@ def _render_plan(
                 lambda percent, detail: progress_callback(90 + int(percent * 5 / 100), detail),
                 content_start=INTRO_DURATION if include_bookends else 0.0,
                 content_end=max(INTRO_DURATION, real_duration - OUTRO_DURATION) if include_bookends else real_duration,
-                audio_delay=audio_delay,
+                audio_delay=audio_delay, fade_content=not loop_applied,
             )
             phase_times["mux_sec"] = round(time.perf_counter() - phase_started, 3)
         else:
@@ -1185,7 +1206,7 @@ def _render_plan(
         _append_export_log(project, "Resource exhaustion: retrying once with one segment worker; quality and sources unchanged")
         return _render_plan(project, segments, master_path, output_path, platform,
                             video_bitrate, warnings, progress_callback, required_space,
-                            master_window_start, _serial_resource_retry=True)
+                            master_window_start, _serial_resource_retry=True, musical_loop=musical_loop)
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -2668,7 +2689,7 @@ def _render_segment(
 
 def _segment_requires_motion_verification(segment: dict[str, Any]) -> bool:
     """Return whether pixel motion is expected from this rendered segment."""
-    return not (
+    return segment.get("media_kind") != "photo" and not (
         _spherical_shot(segment)
         and SPHERICAL_EXPORT_MOTION_MODE == "static"
     )
@@ -3212,6 +3233,12 @@ def _flat_cfr30_seek_arguments(clip_path: str, segment: dict[str, Any],
 
 def _segment_video_command_base(ffmpeg: str, clip_path: str, segment: dict[str, Any], duration: float,
                                 *, source_probe: dict[str, Any] | None = None) -> list[str]:
+    if segment.get("media_kind") == "photo":
+        # Decode a single validated still for the existing shot's duration.
+        # The rest of the common render graph, framing and audio is unchanged.
+        return [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-progress", "pipe:1", "-f", "image2", "-loop", "1",
+                "-framerate", "30", "-t", f"{duration:.6f}", "-i", str(Path(clip_path))]
     exact=_flat_cfr30_seek_arguments(clip_path,segment,source_probe or {})
     seek,length=exact if exact is not None else (
         f"{float(segment['clip_start_sec']):.3f}",
@@ -3401,13 +3428,13 @@ def _try_direct_concat_master_audio(
     concat_path: Path, segment_paths: list[Path], master_path: str, candidate: Path,
     audio_start: float, duration: float, expected_frames: int, video_bitrate: int,
     progress_callback: ProgressCallback | None, phases: dict[str, Any], *,
-    content_start: float, content_end: float, audio_delay: float,
+    content_start: float, content_end: float, audio_delay: float, fade_content: bool = True,
 ) -> Path | None:
     """Build a private, verified master in one pass; cadence repair stays available."""
     started = time.perf_counter()
     _mux_continuous_master_audio(concat_path, master_path, candidate, audio_start,
         duration, video_bitrate, progress_callback, content_start=content_start,
-        content_end=content_end, audio_delay=audio_delay, concat_input=True,
+        content_end=content_end, audio_delay=audio_delay, concat_input=True, fade_content=fade_content,
         video_size_bytes=sum(path.stat().st_size for path in segment_paths))
     phases["mux_sec"] = round(time.perf_counter() - started, 3)
     cadence_started = time.perf_counter()
@@ -3441,6 +3468,7 @@ def _mux_continuous_master_audio(
     audio_delay: float = 0.0,
     concat_input: bool = False,
     video_size_bytes: int | None = None,
+    fade_content: bool = True,
 ) -> None:
     """Mux one continuous master-audio span over the already-concatenated video."""
     ffmpeg = _ffmpeg_path()
@@ -3448,14 +3476,14 @@ def _mux_continuous_master_audio(
     filters = []
     if content_start is not None and content_end is not None:
         selected_duration = max(0.0, content_end - content_start)
-        filters.extend([f"atrim=duration={selected_duration:.3f}", "asetpts=PTS-STARTPTS"])
+        filters.extend([f"atrim=duration={selected_duration:.3f}" if fade_content else f"atrim=end_sample={round(selected_duration*48000)}", "asetpts=PTS-STARTPTS"])
     if audio_delay > 0:
         delay_ms = int(round(audio_delay * 1000))
         filters.append(f"adelay={delay_ms}:all=1")
-    filters.extend(["apad", f"atrim=0:{duration:.3f}", "asetpts=PTS-STARTPTS"])
-    if content_start is not None:
+    filters.extend(["apad", f"atrim=0:{duration:.3f}" if fade_content else f"atrim=end_sample={round(duration*48000)}", "asetpts=PTS-STARTPTS"])
+    if fade_content and content_start is not None:
         filters.append(f"afade=t=in:st={content_start:.3f}:d={CONTENT_FADE_DURATION:.3f}")
-    if content_end is not None:
+    if fade_content and content_end is not None:
         filters.append(f"afade=t=out:st={max(0.0, content_end - CONTENT_FADE_DURATION):.3f}:d={CONTENT_FADE_DURATION:.3f}")
     audio_filter = "[1:a:0]" + ",".join(filters) + "[a]"
     command = [
@@ -3488,7 +3516,7 @@ def _mux_continuous_master_audio(
         "-b:a",
         "192k",
         "-t",
-        f"{duration:.3f}",
+        f"{duration:.3f}" if fade_content else f"{duration:.6f}",
         "-movflags",
         movflags,
         *(extra_args or []),

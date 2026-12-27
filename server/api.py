@@ -1496,7 +1496,7 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
         for storage in files:
             destination = save_media_upload(storage, upload_dir)
             saved.append(str(destination.resolve()))
-        return jsonify(classify_paths(saved))
+        return jsonify(classify_paths(saved, allow_still=True))
 
     @app.post("/api/v1/wizard/reel-overlay")
     def api_wizard_reel_overlay() -> Response:
@@ -5709,7 +5709,7 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
             master = str(body.get("master") or "")
             songs = str(body.get("songs") or "")
             if not _project_matches_inputs(project, master, songs or None, videos):
-                result = register_selected_inputs(project, master or None, songs or None, videos, append_videos=False)
+                result = register_selected_inputs(project, master or None, songs or None, videos, append_videos=False, allow_still=body.get("platform")=="reel")
                 if not master:
                     project.data["inputs"]["master"] = None
                 if not songs:

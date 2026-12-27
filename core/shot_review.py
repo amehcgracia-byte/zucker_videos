@@ -840,7 +840,8 @@ def _render_thumbnail_to_path(project, segment, source, timestamp, output, root,
                     raise ThumbnailRenderError("Could not prepare the vertical preview") from exc
                 timestamp = 0.0
             command = [
-                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{timestamp:.3f}",
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                *([] if segment.get("media_kind")=="photo" and render_source==source else ["-ss", f"{timestamp:.3f}"]),
                 "-i", render_source, "-frames:v", "1", "-threads", "1",
                 "-vf", "scale=270:480" if segment.get("review_canvas") == "reel" else _thumbnail_filter(render_segment, color_profile),
                 "-q:v", "5", "-y", str(temporary_thumbnail),
@@ -865,7 +866,7 @@ def _render_thumbnail_to_path(project, segment, source, timestamp, output, root,
 
 def _thumbnail_asset(root: Path, index: int, segment: dict[str, Any], color_profile=None) -> tuple[str, float, Path]:
     source = _source_for(segment)
-    timestamp = float(segment.get("clip_start_sec") or 0.0) + max(0.1, float(segment.get("duration_sec") or 0.1)) / 2.0
+    timestamp = 0.0 if segment.get("media_kind")=="photo" else float(segment.get("clip_start_sec") or 0.0) + max(0.1, float(segment.get("duration_sec") or 0.1)) / 2.0
     from core.storage import cache_mtime_ns
     source_mtime = cache_mtime_ns(Path(source)) if Path(source).exists() else 0
     pose = json.dumps({**({"review_canvas":segment.get("review_canvas"),"review_layout":segment.get("review_layout"),"treatment":segment.get("reel_mix_treatment"),"subject_center":segment.get("reel_subject_center")} if segment.get("review_canvas") else {}), **({"color_profile":color_profile} if color_profile else {}), **_review_pose_for_cache(segment),**({"flat_framing":segment["flat_framing"]} if segment.get("flat_framing") else {}),**({"flat_crop_version":2} if segment.get("flat_framing") and segment.get("review_canvas")=="reel" else {})}, sort_keys=True)
@@ -884,6 +885,9 @@ class ReviewFramePrefetch:
 
     def submit(self, index: int, segment: dict[str, Any]) -> None:
         segment = _review_segment(self.project, segment)
+        if self.project.data.get("settings",{}).get("wizard",{}).get("platform")=="reel":
+            segment["review_canvas"]="reel"
+            segment["review_layout"]=self.project.data["settings"]["wizard"].get("reel_aspect","9:16")
         source, timestamp, output = _thumbnail_asset(self.root, index, segment)
         if source:
             self.futures.append(self.pool.submit(_render_thumbnail_to_path, self.project,

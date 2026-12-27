@@ -269,9 +269,12 @@ def _render_reel(project, segment, output, ffmpeg):
         source_filter=f"{retime},{source_filter}" if source_filter else retime
     graph=_reel_graph(project,segment,resolved_reel_profile(project,segment),source_filter=source_filter)
     duration=preview_duration(segment)
-    command=[ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-y',
-             '-ss',str(segment.get('clip_start_sec') or 0),'-t',str(duration*speed),'-i',source,
-             '-filter_complex',graph,'-map','[v]',*_ENCODE,*_retimed_frame_limit(segment),str(output)]
+    command=[ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-y']
+    if segment.get("media_kind") == "photo":
+        command += ['-f','image2','-loop','1','-framerate','30','-t',str(duration),'-i',source]
+    else:
+        command += ['-ss',str(segment.get('clip_start_sec') or 0),'-t',str(duration*speed),'-i',source]
+    command += ['-filter_complex',graph,'-map','[v]',*_ENCODE,*_retimed_frame_limit(segment),str(output)]
     subprocess.run(command,check=True,capture_output=True,timeout=120)
 
 

@@ -20,6 +20,7 @@ from core.project import STAGE_NAMES, Project, file_record
 from core.stages.sync import coarse_master_match, content_identity, load_or_compute_clip_envelope, load_or_compute_master_envelope, normalized_onset_envelope, sync_clip, sync_confidence_threshold
 from core.stages.base import stable_fingerprint
 
+REEL_STILL_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".aiff", ".aif", ".m4a"}
 DEFAULT_MASTER_AUDIO_EXTENSIONS = [".mp3"]
 LOGGER = logging.getLogger(__name__)
@@ -535,7 +536,7 @@ def scan_input_paths(paths: list[str]) -> list[Path]:
     return files
 
 
-def classify_paths(paths: list[str], inbox_path: str | None = None) -> dict[str, Any]:
+def classify_paths(paths: list[str], inbox_path: str | None = None, *, allow_still: bool = False) -> dict[str, Any]:
     """Classify local files into master, songs, videos, and ignored groups."""
     result: dict[str, Any] = {
         "inbox_path": inbox_path,
@@ -544,11 +545,13 @@ def classify_paths(paths: list[str], inbox_path: str | None = None) -> dict[str,
         "videos": [],
         "ignored": [],
     }
+    if allow_still:
+        result["photos"] = []
     for raw_path in paths:
         path = Path(raw_path).expanduser()
         if path.is_dir():
             for child in scan_input_paths([str(path)]):
-                item = classify_file(child)
+                item = (classify_file(child, allow_still=True) if allow_still else classify_file(child))
                 result[item["kind"]].append(item)
                 log_classification_verdict(child, item)
             continue
@@ -557,7 +560,7 @@ def classify_paths(paths: list[str], inbox_path: str | None = None) -> dict[str,
             result["ignored"].append(item)
             log_classification_verdict(path, item)
             continue
-        item = classify_file(path)
+        item = (classify_file(path, allow_still=True) if allow_still else classify_file(path))
         result[item["kind"]].append(item)
         log_classification_verdict(path, item)
     _prefer_studio_exports(result)
@@ -568,8 +571,10 @@ _CLASSIFICATION_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
 _CLASSIFICATION_CACHE_LOCK = threading.Lock()
 
 
-def classify_file(path: Path) -> dict[str, Any]:
+def classify_file(path: Path, *, allow_still: bool = False) -> dict[str, Any]:
     """Reuse validated metadata while file identity remains unchanged."""
+    if allow_still and path.suffix.lower() in REEL_STILL_EXTENSIONS:
+        return _classify_reel_still(path)
     # Raw lens pairs depend on an additional file arriving; recheck those.
     if is_raw_360_path(path):
         return _classify_file_uncached(path)
@@ -588,6 +593,33 @@ def classify_file(path: Path) -> dict[str, Any]:
             while len(_CLASSIFICATION_CACHE) > 256:
                 _CLASSIFICATION_CACHE.popitem(last=False)
     return item
+
+
+def _classify_reel_still(path: Path) -> dict[str, Any]:
+    """Validate the decoded image, never classify by MIME or extension alone.
+
+    Still admission is opt-in for the Reel importer; other products retain
+    their original video-only classifier and registration rules.
+    """
+    try:
+        from PIL import Image
+        if path.stat().st_size > 10 * 1024**2 or path.stat().st_size == 0:
+            raise ValueError("Image must be under 10 MiB")
+        formats = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP"}
+        with Image.open(path) as image:
+            if image.format != formats[path.suffix.lower()] or getattr(image, "n_frames", 1) != 1:
+                raise ValueError("Not a supported still image")
+            width, height = image.size
+            if not 0 < width * height <= 40_000_000:
+                raise ValueError("Image exceeds 40 megapixels")
+            image.verify()
+        with Image.open(path) as image:
+            image.load()
+        item = _item(path, "photos", "verified still image")
+        item.update(media_kind="photo", probe={"width":width, "height":height})
+        return item
+    except Exception:
+        return _item(path, "ignored", "Invalid or unsupported still image", checked=False)
 
 
 def _classify_file_uncached(path: Path) -> dict[str, Any]:
@@ -681,6 +713,8 @@ def register_selected_inputs(
     songs_path: str | None = None,
     video_paths: list[str] | None = None,
     append_videos: bool = True,
+    *,
+    allow_still: bool = False,
 ) -> dict[str, Any]:
     """Register selected input files, optionally copying them into the project."""
     copy_inputs = bool(project.data["settings"].setdefault("inputs", {}).get("copy_into_project", False))
@@ -700,12 +734,18 @@ def register_selected_inputs(
         project.data["inputs"]["songs"] = file_record(str(registered_songs))
         earliest_stale_stage = _earliest_stage(earliest_stale_stage, "cut")
     videos = list(project.data["inputs"].get("videos", [])) if append_videos else []
-    for path in expand_video_paths(video_paths or []):
+    for path in expand_video_paths(video_paths or [], allow_still=allow_still):
         if any(_path_is_within(Path(path), root) for root in configured_roots):
             copy_inputs = False
         registered_video = prepare_input_file(project, path, "video") if copy_inputs else Path(path).expanduser().resolve()
         record = file_record(str(registered_video))
-        record.update(video_classification_metadata(registered_video))
+        if allow_still and registered_video.suffix.lower() in REEL_STILL_EXTENSIONS:
+            item = classify_file(registered_video, allow_still=True)
+            if item.get("kind") != "photos":
+                continue
+            record.update(media_kind="photo", filename=registered_video.name, probe=item["probe"])
+        else:
+            record.update(video_classification_metadata(registered_video))
         videos.append(record)
     if video_paths is not None:
         deduped, duplicate_warnings = _dedupe_video_records(videos)
@@ -783,13 +823,13 @@ def reconcile_registered_inputs(project: Project) -> bool:
     return changed
 
 
-def expand_video_paths(paths: list[str]) -> list[str]:
-    """Expand directories and keep only paths classified as video files."""
+def expand_video_paths(paths: list[str], *, allow_still: bool = False) -> list[str]:
+    """Expand directories and retain verified visual sources."""
     expanded: list[str] = []
     for path in scan_input_paths(paths):
-        item = classify_file(path)
+        item = (classify_file(path, allow_still=True) if allow_still else classify_file(path))
         log_classification_verdict(path, item)
-        if item["kind"] == "videos":
+        if item["kind"] == "videos" or (allow_still and item["kind"] == "photos"):
             expanded.append(str(path.resolve()))
     return expanded
 

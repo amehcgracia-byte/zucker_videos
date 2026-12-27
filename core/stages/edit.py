@@ -51,7 +51,7 @@ REEL_MAX_CUT_SEC = 2.0
 REEL_DEFAULT_CUT_TARGET_SEC = 1.75
 REEL_DEFAULT_CUTS_PER_SOURCE = 1.0
 REEL_SINGLE_SOURCE_MIX_INTERVAL_SEC = 5.0
-REEL_PLAN_VERSION = 9  # v8: subject rotation, never the same person in consecutive shots (v7: avoid unreadable stretches)
+REEL_PLAN_VERSION = 11  # A12.2: typed still shots; v8: subject rotation, never the same person in consecutive shots (v7: avoid unreadable stretches)
 MOTION_CATALOG = CATALOG
 MOTION_WEIGHTS = {name: 1.0 for name in MOTION_CATALOG}
 # The previous 1.32x fast setting was too abrupt.  Normal is now the fastest
@@ -301,15 +301,25 @@ def _load_or_analyze_beats(project: Project, coverage: dict[str, Any], progress_
     window = coverage.get("window") or {}
     start = float(window.get("start_sec") or 0.0)
     duration = max(1.0, float(window.get("duration_sec") or 1.0))
+    loop_candidate = None
+    scan_duration = duration
+    if coverage.get("platform") == "reel" and project.data.get("settings", {}).get("wizard", {}).get("smart_loop", True):
+        scan_duration = min(float(window.get("loop_available_end_sec") or start+duration)-start,
+                            180.)
+        scan_duration = max(duration,scan_duration)
     try:
         import librosa
 
-        y, sr = librosa.load(audio_path, sr=22050, mono=True, offset=start, duration=duration)
+        y, sr = librosa.load(audio_path, sr=22050, mono=True, offset=start, duration=scan_duration)
         tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr, units="frames")
         local_beats = [float(value) for value in librosa.frames_to_time(beat_frames, sr=sr)]
         beat_times = [round(start + value, 3) for value in local_beats]
         section_times = [round(start + value, 3) for value in estimate_section_changes(y, sr, local_beats)]
         tempo_value = float(tempo[0] if hasattr(tempo, "__len__") else tempo)
+        if coverage.get("platform") == "reel" and tempo_value>0 and project.data.get("settings", {}).get("wizard", {}).get("smart_loop", True):
+            from core.smart_loop import musical_candidate
+            loop_candidate = musical_candidate(y, sr, start, duration, local_beats)
+
     except Exception:
         beat_times = _fallback_beats(start, duration)
         section_times = []
@@ -333,6 +343,7 @@ def _load_or_analyze_beats(project: Project, coverage: dict[str, Any], progress_
         "window_start_sec": start,
         "window_duration_sec": duration,
         "tempo": tempo_value,
+        **({"loop_candidate":loop_candidate} if coverage.get("platform")=="reel" else {}),
         "beats_sec": beat_times,
         "bars_sec": bars,
         "sections_sec": section_times,
@@ -379,7 +390,7 @@ def _beat_fingerprint(project: Project, coverage: dict[str, Any]) -> str:
         source = inputs["videos"][0]
         if (source.get("probe") or {}).get("audio_codec"):
             audio = {"path": source.get("path"), "probe": source.get("probe")}
-    return stable_fingerprint({"version": 3, "audio": audio, "window": coverage.get("window"), "instrument_highlights": project.data.get("settings", {}).get("wizard", {}).get("instrument_highlights", False)})
+    return stable_fingerprint({"version": 5, "audio": audio, "window": coverage.get("window"), "instrument_highlights": project.data.get("settings", {}).get("wizard", {}).get("instrument_highlights", False)})
 
 
 def _camera_moves_fingerprint(project: Project) -> str:
@@ -523,11 +534,16 @@ def _reel_identity(source: dict[str, Any], shot: dict[str, Any] | None = None) -
     return f"source:{_source_id(source)}"
 
 
+def _reel_still(source: dict[str, Any]) -> bool:
+    """A verified still image is a visual source, not a timed video."""
+    return source.get("media_kind") == "photo"
+
+
 def _reel_shot_options(sources: list[dict[str, Any]], spherical_shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Every distinct shot the Reel can cut to: one per flat camera, one per enabled 360 view."""
     options = []
     for order, source in enumerate(sources):
-        if _source_role(source) == "360" and spherical_shots:
+        if not _reel_still(source) and _source_role(source) == "360" and spherical_shots:
             for shot in spherical_shots:
                 options.append({"source": source, "shot": shot, "order": order,
                                 "identity": _reel_identity(source, shot), "key": f"{_source_id(source)}|{shot.get('type')}"})
@@ -571,6 +587,12 @@ class _ReelSubjectRotation:
             pool = self.options
             self.forced_repeats += 1
         previous_source = _source_id(previous["source"]) if previous else None
+        # In a mixed Reel, the existing rotation must not starve stills
+        # (or unscored video sources) merely because other clips have scores.
+        if any(_reel_still(o["source"]) for o in self.options):
+            unused = [o for o in pool if not self.source_uses.get(_source_id(o["source"]))]
+            if unused:
+                pool = unused
 
         def usable_seconds(option):
             source = option["source"]
@@ -614,7 +636,7 @@ class _ReelSubjectRotation:
             quality_by_key = {o["key"]: (q if q is not None else 0.0) for q, o in measured}
             good = [(q, o) for q, o in measured if q is not None and q >= .46]
             if good:
-                pool = [o for q, o in good]
+                pool = [o for q, o in measured if (q is not None and q >= .46) or _reel_still(o["source"])]
 
         chosen = min(pool, key=rank)
         source_id = _source_id(chosen["source"])
@@ -652,7 +674,7 @@ def _prefetch_damage_checks(segments: list[dict[str, Any]], progress_callback: P
     windows = sorted({(str(segment.get("source_path") or segment.get("clip_path") or ""),
                        float(segment.get("clip_start_sec") or 0.0),
                        float(segment.get("clip_start_sec") or 0.0) + float(segment.get("duration_sec") or 0.0))
-                      for segment in segments if not segment.get("spherical_shot")})
+                      for segment in segments if not segment.get("spherical_shot") and not _reel_still(segment)})
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="reel-integrity") as pool:
         futures = [pool.submit(damaged_spans, *window) for window in windows]
         try:
@@ -690,9 +712,7 @@ def _reel_promo_plan_pass(
     smart_loop = None
     if wizard.get("smart_loop", True):
         from core.smart_loop import select_loop_window
-        smart_loop = select_loop_window(
-            start, duration, beats
-        )
+        smart_loop = beats.get("loop_candidate") if "loop_candidate" in beats else select_loop_window(start, duration, beats)
         if smart_loop:
             start = smart_loop["start_sec"]
             duration = smart_loop["duration_sec"]
@@ -706,7 +726,7 @@ def _reel_promo_plan_pass(
     # One video is a continuous Reel source, not a one-camera multicam edit.
     # Keep the take intact and align its source position with the selected
     # audio window. Aspect ratio is applied later by the export renderer.
-    if len(sources) == 1 and coverage.get("single_source_reel") is True:
+    if len(sources) == 1 and coverage.get("single_source_reel") is True and not _reel_still(sources[0]):
         source = sources[0]
         source_duration = max(0.0, float(source.get("duration_sec") or 0.0))
         warnings = list(coverage.get("warnings") or [])
@@ -758,6 +778,9 @@ def _reel_promo_plan_pass(
             "platform": "reel",
             "reel_plan_version": REEL_PLAN_VERSION,
             "reel_duration_sec": round(duration, 6),
+            "smart_loop": smart_loop if smart_loop and abs(duration-smart_loop["duration_sec"])<.001 else None,
+            "master_window_start_sec": round(start, 6),
+            "master_window_end_sec": round(start+duration, 6),
             "reel_aspect": str(wizard.get("reel_aspect") or "9:16"),
             "reel_mix_vertical_ratio": wizard.get("reel_mix_vertical_ratio", "auto"),
             "reel_text_overlays": list(wizard.get("reel_text_overlays") or []),
@@ -796,6 +819,8 @@ def _reel_promo_plan_pass(
         math.ceil(len(sources) * cuts_per_source),
         len(sources),
     )
+    if len(sources) == 1 and _reel_still(sources[0]):
+        duration_slots = 1
     slot_duration = (end - start) / duration_slots
     boundaries = [start + slot_duration * index for index in range(duration_slots + 1)]
     # Snap internal boundaries to measured beats without changing the slot count.
@@ -829,6 +854,8 @@ def _reel_promo_plan_pass(
         # two consecutive shots, even from different cameras or 360 views.
         def candidate_quality(option):
             candidate = option["source"]
+            if _reel_still(candidate):
+                return None
             windows = (candidate.get("director_quality") or {}).get("windows") or []
             if not windows:
                 return None
@@ -860,9 +887,12 @@ def _reel_promo_plan_pass(
         clip_start = max(0.0, ((index * 1.37) % max(0.1, source_duration - seg_duration))) if source_duration > seg_duration else 0.0
         used = used_highlights.setdefault(_source_id(source), [])
         blocked = damaged_by_source.setdefault(_source_id(source), [])
-        clip_start = _reel_quality_start(source, seg_duration, used, clip_start, blocked)
+        is_still = _reel_still(source)
+        # A photo has one source frame; its hold duration belongs to this
+        # existing Reel slot, not to the input file or a second scheduler.
+        clip_start = 0.0 if is_still else _reel_quality_start(source, seg_duration, used, clip_start, blocked)
         damage_found = False
-        if check_damage:
+        if check_damage and not is_still:
             clip_start, damage_found = _readable_reel_start(source, seg_duration, used, clip_start, blocked)
         if damage_found:
             damaged_sources.add(str(source.get("filename") or Path(str(source.get("path") or "video")).name))
@@ -880,13 +910,19 @@ def _reel_promo_plan_pass(
             "camera_id": _camera_id(source),
                 "source_id": _source_id(source),
         }
-        if source.get("musician_evidence"):
+        if is_still:
+            segment["media_kind"] = "photo"
+        if not is_still and source.get("musician_evidence"):
             from core.musician_evidence_a10 import push_identity_for_window
             segment["musician_evidence"] = push_identity_for_window(source["musician_evidence"],
                 segment["clip_start_sec"], segment["clip_start_sec"] + segment["duration_sec"])
         role = _source_role(source)
         segment["editorial_subject"] = option["identity"]
-        if role == "360":
+        if is_still:
+            # Framing/rendering uses the same Reel segment contract; no
+            # camera tracking or audio sync is meaningful for a still.
+            segment["reel_subject_center"] = {"x": .5, "y": .5}
+        elif role == "360":
             shot = dict(option["shot"]) if option.get("shot") else {
                 "type": "promo_360", "label": "360 promo", "yaw": 0.0, "pitch": 0.0, "fov": 95.0, "weight": 1.0,
             }
@@ -919,7 +955,7 @@ def _reel_promo_plan_pass(
         elif role == "handheld":
             target_x, target_y = _reel_target_for_source(source, clip_start, seg_duration)
             segment["reel_subject_center"] = {"x": target_x, "y": target_y}
-        if role == "fixed_rear" and not segment.get("motion"):
+        if not is_still and role == "fixed_rear" and not segment.get("motion"):
             target_x, target_y = _reel_target_for_source(source, clip_start, seg_duration)
             segment["reel_subject_center"] = {"x": target_x, "y": target_y}
         segments.append(segment)
@@ -934,6 +970,7 @@ def _reel_promo_plan_pass(
         "platform": "reel",
         "reel_plan_version": REEL_PLAN_VERSION,
         "reel_duration_sec": round(duration, 6),
+        "smart_loop": smart_loop,
         "reel_aspect": str(wizard.get("reel_aspect") or "9:16"),
         "reel_mix_vertical_ratio": wizard.get("reel_mix_vertical_ratio", "auto"),
         "reel_text_overlays": list(wizard.get("reel_text_overlays") or []),
