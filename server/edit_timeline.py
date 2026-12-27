@@ -305,7 +305,10 @@ def register_edit_timeline(app,project,invalidate):
             from core.camera_types import kind as camera_kind
             records=p.data.get('inputs',{}).get('videos',[])
             def label(c):
-                if c.get('media_kind')=='photo':return 'Photo · '+str(c.get('filename') or Path(c['source_path']).name)
+                if c.get('media_kind')=='photo':
+                    photos=[r for r in records if r.get('media_kind')=='photo']
+                    number=next((j+1 for j,r in enumerate(photos) if r.get('path')==c.get('source_path')),None)
+                    return 'Photo '+str(number) if number is not None else 'Photo'
                 number=next((j+1 for j,r in enumerate(records) if r.get('path')==c.get('source_path')),None)
                 return ('Camera '+str(number).zfill(2)+' · ' if number is not None else '')+{'360':'360','fixed':'Fixed','moving':'Moving'}[camera_kind(p,c)]+(' · '+str(c['spherical_shot'].get('label') or 'View') if c.get('spherical_shot') else '')
             from core.video_light import settings as light_settings, DEFAULT
