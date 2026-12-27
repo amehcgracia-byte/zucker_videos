@@ -922,6 +922,7 @@ def _reel_promo_plan_pass(
             # Framing/rendering uses the same Reel segment contract; no
             # camera tracking or audio sync is meaningful for a still.
             segment["reel_subject_center"] = {"x": .5, "y": .5}
+            segment["motion_enabled"] = True
         elif role == "360":
             shot = dict(option["shot"]) if option.get("shot") else {
                 "type": "promo_360", "label": "360 promo", "yaw": 0.0, "pitch": 0.0, "fov": 95.0, "weight": 1.0,
