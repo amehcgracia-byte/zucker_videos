@@ -54,7 +54,7 @@ def snapshot(p,kind,data):
         if kind=='show':a=clock;b=a+(s['end_frame']-s['start_frame'])/fps;clock=b;label=f"Shot {i+1} · {float(s.get('zoom') or 1):.1f}×"
         elif kind=='music':
             from core.camera_types import kind as camera_kind
-            a=float(s['master_start_sec']);b=a+float(s['duration_sec']);label=f'{i+1:02d} · '+{'fixed':'Fixed','moving':'Moving','360':'360'}[camera_kind(p,s)]
+            a=float(s['master_start_sec']);b=a+float(s['duration_sec']);label=f'{i+1:02d} · '+('Photo' if s.get('media_kind')=='photo' else {'fixed':'Fixed','moving':'Moving','360':'360'}[camera_kind(p,s)])
             if s.get('spherical_shot'):label+=' · '+str(s['spherical_shot'].get('label') or s['spherical_shot'].get('type') or 'View')
         else:a=float(s['start']);b=float(s['end']);label=', '.join(s.get('shows') or []) if kind=='podcast' else Path((s.get('pictures') or [{}])[0].get('path') or '').stem
         shots.append({'index':i,'start':a,'end':b,'label':label or f'Shot {i+1}'})
@@ -63,7 +63,8 @@ def snapshot(p,kind,data):
         left,right=shots[i-1],shots[i];lo=left['start']+MIN;hi=right['end']-MIN
         if kind=='music':
             l,r=raw[i-1],raw[i];at=right['start']
-            lo=max(lo,at-float(r['clip_start_sec']));hi=min(hi,at+duration(l)-float(l['clip_start_sec'])-float(l['duration_sec']))
+            if r.get('media_kind')!='photo':lo=max(lo,at-float(r['clip_start_sec']))
+            if l.get('media_kind')!='photo':hi=min(hi,at+duration(l)-float(l['clip_start_sec'])-float(l['duration_sec']))
         bounds.append({'index':i,'at':right['start'],'min':lo,'max':hi})
     return {'project_id':str(p.folder),'kind':kind,'revision':revision(data),'shots':shots,'boundaries':bounds,'fps':fps}
 
@@ -76,7 +77,7 @@ def roll(data,kind,index,at):
         # Words are reassigned from the immutable source clock after the roll.
         for s in (l,r):s['words']=[w['index'] for w in data.get('words',[]) if s['start_frame']/fps<=float(w['start'])<s['end_frame']/fps and 'index' in w]
     elif kind=='music':
-        delta=at-float(r['master_start_sec']);l['duration_sec']=round(float(l['duration_sec'])+delta,6);r['duration_sec']=round(float(r['duration_sec'])-delta,6);r['master_start_sec']=at;r['clip_start_sec']=round(float(r['clip_start_sec'])+delta,6)
+        delta=at-float(r['master_start_sec']);l['duration_sec']=round(float(l['duration_sec'])+delta,6);r['duration_sec']=round(float(r['duration_sec'])-delta,6);r['master_start_sec']=at;r['clip_start_sec']=0.0 if r.get('media_kind')=='photo' else round(float(r['clip_start_sec'])+delta,6)
         for s in (l,r):
             for key in ('frame_count','master_end_sec'):s.pop(key,None)
     else:
@@ -186,11 +187,16 @@ def register_edit_timeline(app,project,invalidate):
             for key in ('proxy_path','spherical_source_path','spherical_shot','reel_framing','projection','flat_framing','stage_performers','performer_view','performer_evidence','motion','manual_view','performer_view_name','motion_enabled','stabilization'):
                 candidate.pop(key,None)
                 if key!='stabilization' and c.get(key) is not None:candidate[key]=c[key]
+            if candidate.get('media_kind')=='photo':
+                candidate.update(clip_start_sec=0.0, motion_enabled=True, playback_speed=1.0)
+                candidate.pop('motion',None)
             if candidate.get('projection') in ('equirect','raw_insv') and not candidate.get('spherical_shot'):candidate['spherical_shot']={'type':'manual','yaw':0,'pitch':0,'fov':95,'projection_preset':'normal'}
             key=(path,json.dumps(candidate.get('spherical_shot'),sort_keys=True))
             if key in seen:continue
             try:
-                if candidate['clip_start_sec']<0 or candidate['clip_start_sec']+float(s['duration_sec'])>duration(candidate)+.02:continue
+                if candidate.get('media_kind')=='photo':
+                    if not Path(path).is_file():continue
+                elif candidate['clip_start_sec']<0 or candidate['clip_start_sec']+float(s['duration_sec'])>duration(candidate)+.02:continue
             except (OSError,ValueError):continue
             seen.add(key);out.append(resolved(p,candidate))
         return out
@@ -299,6 +305,7 @@ def register_edit_timeline(app,project,invalidate):
             from core.camera_types import kind as camera_kind
             records=p.data.get('inputs',{}).get('videos',[])
             def label(c):
+                if c.get('media_kind')=='photo':return 'Photo · '+str(c.get('filename') or Path(c['source_path']).name)
                 number=next((j+1 for j,r in enumerate(records) if r.get('path')==c.get('source_path')),None)
                 return ('Camera '+str(number).zfill(2)+' · ' if number is not None else '')+{'360':'360','fixed':'Fixed','moving':'Moving'}[camera_kind(p,c)]+(' · '+str(c['spherical_shot'].get('label') or 'View') if c.get('spherical_shot') else '')
             from core.video_light import settings as light_settings, DEFAULT
@@ -331,7 +338,7 @@ def register_edit_timeline(app,project,invalidate):
             return jsonify(draft_preview=True,stabilization_supported=True,stabilization=choices[0].get('stabilization') is True,saved_views=[
                 {'name':name,'source_path':source,'spherical_shot':view.get('spherical_shot'),'flat_framing':view.get('flat_framing'),'motion_enabled':view.get('motion_enabled') is True}
                 for source,names in saved_views.items() for name,view in names.items()
-            ],performers=data['segments'][i].get('stage_performers') or [],performer_view=data['segments'][i].get('performer_view'),performer_evidence=data['segments'][i].get('performer_evidence'),playback_speed=float(data['segments'][i].get('playback_speed',1.0)),movement=movement_active,reel_contain=p.data.get('settings',{}).get('wizard',{}).get('reel_aspect')=='mix' or (p.data.get('settings',{}).get('wizard',{}).get('reel_aspect')=='mix_vertical_horizontal' and data['segments'][i].get('reel_mix_treatment')=='horizontal'),project_id=str(p.folder),revision=revision(data),platform=data.get('platform') or p.data.get('settings',{}).get('wizard',{}).get('platform'),pose=data['segments'][i].get('spherical_shot') or {},framing=data['segments'][i].get('flat_framing') or {'zoom':1,'x':.5,'y':.5},light=light_settings(p,choices[0]) or {**DEFAULT,'auto':False},choices=[{'label':label(c),'spherical':bool(c.get('spherical_shot')),'kind':camera_kind(p,c),'stabilization':c.get('stabilization') is True,'source_path':str(c.get('source_path') or c.get('clip_path') or ''),'pose':c.get('spherical_shot') or {},'framing':c.get('flat_framing') or {'zoom':1,'x':.5,'y':.5},'movement':effective_motion(c),'light':light_settings(p,c) or {**DEFAULT,'auto':False}} for c in choices])
+            ],performers=data['segments'][i].get('stage_performers') or [],performer_view=data['segments'][i].get('performer_view'),performer_evidence=data['segments'][i].get('performer_evidence'),playback_speed=float(data['segments'][i].get('playback_speed',1.0)),movement=movement_active,reel_contain=p.data.get('settings',{}).get('wizard',{}).get('reel_aspect')=='mix' or (p.data.get('settings',{}).get('wizard',{}).get('reel_aspect')=='mix_vertical_horizontal' and data['segments'][i].get('reel_mix_treatment')=='horizontal'),project_id=str(p.folder),revision=revision(data),platform=data.get('platform') or p.data.get('settings',{}).get('wizard',{}).get('platform'),pose=data['segments'][i].get('spherical_shot') or {},framing=data['segments'][i].get('flat_framing') or {'zoom':1,'x':.5,'y':.5},light=light_settings(p,choices[0]) or {**DEFAULT,'auto':False},choices=[{'label':label(c),'spherical':bool(c.get('spherical_shot')),'kind':('photo' if c.get('media_kind')=='photo' else camera_kind(p,c)),'stabilization':c.get('stabilization') is True,'source_path':str(c.get('source_path') or c.get('clip_path') or ''),'pose':c.get('spherical_shot') or {},'framing':c.get('flat_framing') or {'zoom':1,'x':.5,'y':.5},'movement':effective_motion(c),'light':light_settings(p,c) or {**DEFAULT,'auto':False}} for c in choices])
         except (OSError,ValueError,KeyError,IndexError) as e:return jsonify(error={'message':str(e)}),400
     @app.patch('/api/v1/edit/shot')
     @foreground_edit
@@ -382,7 +389,7 @@ def register_edit_timeline(app,project,invalidate):
                 before=data['segments'][i];s=copy.deepcopy(choices[choice])
                 playback_speed=float(body.get('playback_speed',before.get('playback_speed',1.0)))
                 if not math.isfinite(playback_speed) or not .5<=playback_speed<=2.0:raise ValueError('Choose a shot speed between 0.5x and 2x')
-                s['playback_speed']=round(playback_speed,3)
+                s['playback_speed']=1.0 if s.get('media_kind')=='photo' else round(playback_speed,3)
                 movement=body.get('movement',before.get('motion_enabled',True))
                 if not isinstance(movement,bool):raise ValueError('Movement must be a checkbox value')
                 # Switching camera never reuses the previous camera's animated
@@ -397,9 +404,9 @@ def register_edit_timeline(app,project,invalidate):
                     before.get('stabilization') if choice == 0 else None
                 )
                 if stabilization is not None and type(stabilization) is not bool:raise ValueError('Choose stabilization on or off')
-                if stabilization and camera_kind(p,s)!='moving':
+                if stabilization and (s.get('media_kind')=='photo' or camera_kind(p,s)!='moving'):
                     raise ValueError('Stabilization is only available for moving cameras')
-                if camera_kind(p,s)=='moving' and stabilization is not None:
+                if s.get('media_kind')!='photo' and camera_kind(p,s)=='moving' and stabilization is not None:
                     s['stabilization']=stabilization
                 else:s.pop('stabilization',None)
 
@@ -619,7 +626,7 @@ def register_edit_timeline(app,project,invalidate):
             shot=current_music_shot(p,data,i)[0] if choice==0 else music_choices(p,data,i)[choice]
             from core.shot_review import _source_for, _spherical_analysis_source
             source=Path(_spherical_analysis_source(p,shot) if shot.get('spherical_shot') else _source_for(shot))
-            at=float(shot.get('clip_start_sec') or 0)+float(shot['duration_sec'])/2
+            at=0.0 if shot.get('media_kind')=='photo' else float(shot.get('clip_start_sec') or 0)+float(shot['duration_sec'])/2
             f=str(tool_status().get('ffmpeg_path') or 'ffmpeg')
             filters=[]
             if request.args.get('original')!='1':
@@ -645,7 +652,8 @@ def register_edit_timeline(app,project,invalidate):
             target=p.cache_dir/'camera_frames'/f'{key}.jpg'
             with _FRAME_LOCKS[int(key[:8],16)%len(_FRAME_LOCKS)]:
                 if not target.is_file():
-                    image=subprocess.check_output([f,'-v' ,'error','-nostdin','-ss',str(at),'-i',str(source),'-frames:v','1','-vf',','.join(filters),'-f','image2pipe','-vcodec','mjpeg','-q:v','3','-threads','1','-'],timeout=30)
+                    image=subprocess.check_output([f,'-v' ,'error','-nostdin',*([] if shot.get('media_kind')=='photo' else ['-ss',str(at)]),'-i',str(source),'-frames:v','1','-vf',','.join(filters),'-f','image2pipe','-vcodec','mjpeg','-q:v','3','-threads','1','-'],timeout=30)
+                    if not image:raise ValueError('No decoded frame')
                     target.parent.mkdir(parents=True,exist_ok=True)
                     temporary=target.with_suffix('.tmp')
                     temporary.write_bytes(image);temporary.replace(target)

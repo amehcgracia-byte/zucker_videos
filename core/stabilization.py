@@ -129,7 +129,7 @@ def measured_shake(segment):
 def effective(project, segment):
     from core.camera_types import kind
 
-    if segment.get("placeholder"):
+    if segment.get("placeholder") or segment.get("media_kind") == "photo":
         return False
 
     if segment.get("spherical_shot"):

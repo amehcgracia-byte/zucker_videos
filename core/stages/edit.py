@@ -3509,7 +3509,7 @@ def registered_video_sources(project: Project) -> list[dict[str, Any]]:
 def bind_segment_source(segment: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
     """Replace source-scoped identity as one unit; preserve the authored clock."""
     result = dict(segment)
-    for key in (*IDENTITY_FIELDS, "source_id"):
+    for key in (*IDENTITY_FIELDS, "source_id", "media_kind"):
         result.pop(key, None)
         if source.get(key) is not None:
             result[key] = source[key]

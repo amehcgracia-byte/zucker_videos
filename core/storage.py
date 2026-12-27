@@ -146,6 +146,12 @@ def configure_working_storage() -> Path:
 def whisper_model_path(name: str) -> str:
     if Path(name).is_dir():
         return name
+    installed = os.environ.get('MONTARA_WHISPER_SMALL_DIR')
+    if installed and name == 'small':
+        folder = Path(installed)
+        if all((folder / file).is_file() for file in ('model.bin','config.json','tokenizer.json')) and any(folder.glob('vocabulary.*')):
+            return str(folder)
+        raise FileNotFoundError('The installed Whisper small model is incomplete')
     from faster_whisper.utils import download_model
     folder = data_root() / 'Cache' / 'WhisperModels' / name.replace('/', '--')
     if all((folder / file).is_file() for file in ('model.bin','config.json','tokenizer.json')) and any(folder.glob('vocabulary.*')):

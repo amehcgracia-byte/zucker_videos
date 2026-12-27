@@ -326,6 +326,8 @@ def _candidate_keys(candidate: dict[str, Any], synced: bool = True) -> set[str]:
 
 def _candidate_has_subject(candidate: dict[str, Any], segment: dict[str, Any]) -> bool:
     """Reject known empty/corner flat frames from the replacement reserve."""
+    if candidate.get("media_kind") == "photo":
+        return True
     projection = str(candidate.get("projection") or segment.get("projection") or "").lower()
     if projection in {"equirect", "raw_insv"} or candidate.get("spherical_shot"):
         return True
@@ -591,7 +593,7 @@ def _review_candidate_pool(
 
         # A Reel has no sync constraint, so each source can provide several
         # genuinely different moments for the same review slot.
-        if platform == "reel":
+        if platform == "reel" and source_records[0].get("media_kind") != "photo":
             source = source_records[0]
             try:
                 duration = max(0.0, float(source.get("duration_sec") or 0.0))
@@ -614,7 +616,7 @@ def _review_candidate_pool(
             (record for records in by_path.values() for record in records if _same_source_identity(record, planned)),
             None,
         )
-        if source is None:
+        if source is None or source.get("media_kind") == "photo" or planned.get("media_kind") == "photo":
             continue
         candidate = dict(source)
         for key in ("clip_start_sec", "motion", "spherical_shot", "projection", "shot_quality_score", "motion_score"):
@@ -643,7 +645,7 @@ def _candidate_reserve_path(project: Project, coverage: dict[str, Any], segments
     digest = (context or _reserve_context(project, coverage, segments, platform)).copy()
     slot = {key: segment.get(key) for key in ("master_start_sec", "duration_sec", "source_path", "projection")}
     digest.update(json.dumps(slot, sort_keys=True, default=str).encode())
-    digest.update(b', "version": 5}')
+    digest.update(b', "version": 6}')
     return project.cache_dir / "review_candidates" / f"{digest.hexdigest()[:24]}.json"
 
 
@@ -986,6 +988,7 @@ def review_items(
         items.append({
             "index": index,
             "camera_type": camera_kind(project,segment),
+            "media_kind": segment.get("media_kind"),
             "thumbnail": f"/api/v1/wizard/review/thumbnail/{signature}/{output.name}" if output.name and output.exists() else None,
             "thumbnail_status": thumbnail_state,
             "thumbnail_asset": output.name,
@@ -1165,7 +1168,7 @@ def replace_slots(project: Project, rejected: list[int]) -> dict[str, Any]:
         candidates, counts = _replacement_candidates(pool, segment, tried, platform)
         sole_shot = not segment.get("filler") and not any(other_index != index and _same_source_file(other, segment)
                             for other_index, other in enumerate(segments))
-        if sole_shot:
+        if sole_shot and segment.get("media_kind") != "photo":
             # Every Drop box video must stay in the edit (coverage guard). The
             # only shot of a video may move to another moment, never to another
             # camera: replacing Conteint.mp4's only shot with a second
@@ -1175,6 +1178,11 @@ def replace_slots(project: Project, rejected: list[int]) -> dict[str, Any]:
                 candidates, _ = _replacement_candidates(
                     [item for item in pool if _same_source_file(item, segment)], segment, tried, platform,
                     require_subject=False)
+        if not candidates and platform == "reel" and any(c.get("media_kind") == "photo" for c in pool):
+            # Photos have one frame; cycle again once the alternatives have been tried.
+            tried = _candidate_keys(segment, False)
+            retry_pool = pool if not sole_shot or segment.get("media_kind") == "photo" else [c for c in pool if _same_source_file(c, segment)]
+            candidates, counts = _replacement_candidates(retry_pool, segment, tried, platform)
         if not candidates:
             unavailable.add(index)
             reason = ("only_shot_of_this_video" if sole_shot else
@@ -1230,7 +1238,12 @@ def replace_slots(project: Project, rejected: list[int]) -> dict[str, Any]:
         new_segment["filename"] = candidate.get("filename") or Path(str(new_segment["clip_path"])).name
         from core.stages.edit import bind_segment_source
         new_segment = bind_segment_source(new_segment, candidate)
-        if candidate.get("motion"):
+        if platform == "reel" and (candidate.get("media_kind") == "photo" or segment.get("media_kind") == "photo"):
+            for field in ("motion_enabled", "manual_view", "camera_motion_target", "reel_subject_center", "playback_speed", "performer_view_name", "performer_evidence", "stage_performers"):
+                new_segment.pop(field, None)
+            if candidate.get("media_kind") == "photo":
+                new_segment.update(motion_enabled=True, reel_subject_center={"x":.5,"y":.5})
+        if candidate.get("motion") and candidate.get("media_kind") != "photo":
             new_segment["motion"] = candidate["motion"]
         if platform == "youtube":
             # The candidate's offset is its position on the master timeline;
@@ -1242,7 +1255,7 @@ def replace_slots(project: Project, rejected: list[int]) -> dict[str, Any]:
                 float(segment.get("master_start_sec") or 0.0) - candidate_offset,
             )
         else:
-            new_segment["clip_start_sec"] = float(candidate.get("clip_start_sec") or 0.0)
+            new_segment["clip_start_sec"] = 0.0 if candidate.get("media_kind") == "photo" else float(candidate.get("clip_start_sec") or 0.0)
         if candidate.get("projection"):
             new_segment["projection"] = candidate["projection"]
         for stale_key in ("proxy_path", "spherical_source_path", "spherical_shot", "reel_framing"):
