@@ -262,6 +262,7 @@ class EditStage(Stage):
             validate_plan_camera_source_consistency(plan, sources=registered_video_sources(project))
         else:
             validate_plan_camera_source_consistency(plan)
+        plan["review_omitted_photos"] = []
         write_artifact_json(artifact_path(project, "edit_plan.json"), plan)
         progress_callback(100, t("edit_plan_ready"))
         return self.outputs(project)

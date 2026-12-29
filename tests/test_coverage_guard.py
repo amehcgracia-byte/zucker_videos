@@ -90,3 +90,47 @@ def test_unused_filler_video_does_not_block_export(tmp_path, monkeypatch):
     project = _project(tmp_path, used_second=False)
     project.data["settings"].setdefault("edit", {})["fillers"] = [project.data["inputs"]["videos"][1]["path"]]
     assert_all_dropbox_videos_used(project)
+
+
+def test_reviewed_photo_does_not_block_reel_but_unreviewed_photo_does(tmp_path):
+    project = _project(tmp_path, used_second=False)
+    photo = project.data["inputs"]["videos"][1]
+    photo["media_kind"] = "photo"
+    path = project.artifacts_dir / "edit_plan.json"
+    plan = json.loads(path.read_text())
+    plan.update(platform="reel", segments=plan["segments"] * 2, review_omitted_photos=[])
+    path.write_text(json.dumps(plan))
+    with pytest.raises(CoverageInvariantError):
+        assert_all_dropbox_videos_used(project)
+    plan["review_omitted_photos"] = [photo["path"]]
+    path.write_text(json.dumps(plan))
+    assert_all_dropbox_videos_used(project)
+    photo["media_kind"] = "video"
+    with pytest.raises(CoverageInvariantError):
+        assert_all_dropbox_videos_used(project)
+    photo["media_kind"] = "photo"
+    plan["platform"] = "youtube"
+    path.write_text(json.dumps(plan))
+    with pytest.raises(CoverageInvariantError):
+        assert_all_dropbox_videos_used(project)
+
+
+def test_legacy_photo_swap_requires_successful_current_slot(tmp_path):
+    project = _project(tmp_path, used_second=False)
+    first, second = project.data["inputs"]["videos"]
+    second["media_kind"] = "photo"
+    path = project.artifacts_dir / "edit_plan.json"
+    plan = json.loads(path.read_text())
+    plan.update(platform="reel", segments=plan["segments"] * 2)
+    path.write_text(json.dumps(plan))
+    history = {"0": [first["path"] + "|0.000000", second["path"] + "|0.0"]}
+    wizard = project.data["settings"].setdefault("wizard", {})
+    wizard["review_exclusions"] = history
+    with pytest.raises(CoverageInvariantError):
+        assert_all_dropbox_videos_used(project)
+    wizard["review_attempts"] = history
+    assert_all_dropbox_videos_used(project)
+    plan["review_omitted_photos"] = []
+    path.write_text(json.dumps(plan))
+    with pytest.raises(CoverageInvariantError):
+        assert_all_dropbox_videos_used(project)

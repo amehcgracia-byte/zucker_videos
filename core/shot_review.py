@@ -1128,6 +1128,8 @@ def replace_slots(project: Project, rejected: list[int]) -> dict[str, Any]:
     # record of every candidate that has been displayed to the reviewer.
     exclusions = wizard.setdefault("review_exclusions", {})
     unavailable = set(int(value) for value in wizard.setdefault("review_unavailable", []))
+    from core.coverage_guard import reviewed_photo_omissions, _normal
+    omitted_photos = reviewed_photo_omissions(project, plan)
     replaced: list[int] = []
     diagnostics: list[dict[str, Any]] = []
     for raw_index in rejected:
@@ -1268,6 +1270,8 @@ def replace_slots(project: Project, rejected: list[int]) -> dict[str, Any]:
         # Keep the legacy field populated for readers of older project data.
         attempts[slot_key] = sorted(tried)
         attempts.pop(index, None)
+        if platform == "reel" and segment.get("media_kind") == "photo" and sole_shot and not _same_source_file(new_segment, segment):
+            omitted_photos.add(_normal(segment.get("source_path") or segment.get("clip_path")))
         segments[index] = new_segment
         unavailable.discard(index)
         replaced.append(index)
@@ -1279,6 +1283,9 @@ def replace_slots(project: Project, rejected: list[int]) -> dict[str, Any]:
            for i, original in untouched_shots.items()):
         raise ValueError('Replacing one shot attempted to modify another shot')
     plan["segments"] = segments
+    if platform == "reel":
+        active = {_normal(s.get("source_path") or s.get("clip_path")) for s in segments}
+        plan["review_omitted_photos"] = sorted(omitted_photos - active - {""})
     artifact_path(project, "edit_plan.json").write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     project.data["settings"]["wizard"]["review_attempts"] = attempts
     project.data["settings"]["wizard"]["review_exclusions"] = exclusions

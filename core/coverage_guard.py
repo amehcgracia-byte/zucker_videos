@@ -86,6 +86,32 @@ def _sync_related_reason(reason: str) -> bool:
     return any(token in text for token in ("sync", "confidence", "offset", "sync_map", "correlation"))
 
 
+def reviewed_photo_omissions(project: Project, plan: dict[str, Any]) -> set[str]:
+    """Only photos explicitly replaced in this Reel may be absent at export."""
+    if str(plan.get("platform") or "").lower() != "reel":
+        return set()
+    photos = {
+        _normal(record.get("path")) for record in project.data.get("inputs", {}).get("videos") or []
+        if record.get("media_kind") == "photo"
+    }
+    if "review_omitted_photos" in plan:
+        return photos.intersection(_normal(path) for path in plan["review_omitted_photos"])
+    # Older plans recorded successful swaps in both per-slot histories.
+    # Require the current displayed source as well as a previously displayed
+    # photo in both histories; an unreviewed/failed slot is not consent.
+    wizard = project.data.get("settings", {}).get("wizard", {})
+    attempts = wizard.get("review_attempts") or {}
+    exclusions = wizard.get("review_exclusions") or {}
+    reviewed = set()
+    for index, segment in enumerate(plan.get("segments") or []):
+        keys = set(attempts.get(str(index)) or []).intersection(exclusions.get(str(index)) or [])
+        sources = {_normal(key.split("|", 1)[0]) for key in keys if "|" in key}
+        current = _normal(segment.get("source_path") or segment.get("clip_path"))
+        if current and current in sources:
+            reviewed.update(photos.intersection(sources - {current}))
+    return reviewed
+
+
 def _coverage_gaps(project: Project) -> tuple[list[dict[str, Any]], bool]:
     """Return missing videos and whether every omission is sync-related."""
     from core.fillers import filler_paths
@@ -103,7 +129,9 @@ def _coverage_gaps(project: Project) -> tuple[list[dict[str, Any]], bool]:
             value = _normal(segment.get(key))
             if value:
                 used.add(value)
-    missing = [record for record in videos if not any(_matches(record.get("path"), path) for path in used)]
+    reviewed = reviewed_photo_omissions(project, plan)
+    missing = [record for record in videos if _normal(record.get("path")) not in reviewed
+               and not any(_matches(record.get("path"), path) for path in used)]
     if not missing:
         return [], False
     lines = ["Export blocked: every video in the Drop box must appear in at least one edit segment."]
@@ -125,7 +153,7 @@ def reel_capacity_warning(project: Project, gaps: list[dict[str, Any]] | None = 
     """Return a warning when a Reel has fewer cut slots than input videos.
 
     A Reel with fewer slots than sources cannot satisfy literal one-segment
-    coverage.  This is the only Reel exception: genuine omissions when there
+    coverage.  Apart from explicit photo swaps, genuine omissions when there
     are enough slots remain a hard export error.
     """
     from core.fillers import filler_paths
