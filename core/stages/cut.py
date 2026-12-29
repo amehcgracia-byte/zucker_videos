@@ -45,6 +45,7 @@ class CutStage(Stage):
                 "settings": project.data["settings"].get(self.name, {}),
                 "algorithm_version": COVERAGE_ALGORITHM_VERSION,
                 "platform": platform,
+                "locked_audio_trim": (project.data.get("settings", {}).get("wizard", {}).get("audio_trim") or {}) if platform == "reel" else None,
             }
         )
 
@@ -115,7 +116,7 @@ class CutStage(Stage):
             # never silently relocates it to an automatically detected energy
             # peak.
             available_end = float(window["start_sec"]) + float(window.get("duration_sec") or 0.0)
-            if float(window.get("duration_sec") or 0.0) > reel_duration:
+            if not window.get("locked_loop") and float(window.get("duration_sec") or 0.0) > reel_duration:
                 window = {**window, "duration_sec": reel_duration, "trim_end_sec": float(window["start_sec"]) + reel_duration}
             # Keep the authorized selection boundary for bounded musical-loop search.
             window["loop_available_end_sec"] = available_end
@@ -185,6 +186,13 @@ def load_coverage(project: Project) -> dict[str, Any]:
 def _selected_window(songs: list[dict[str, Any]], song_choice: Any, sync_map: dict[str, Any], wizard: dict[str, Any] | None = None) -> dict[str, Any]:
     wizard = wizard or {}
     trim = wizard.get("audio_trim") or {}
+    if wizard.get("platform") == "reel" and trim.get("locked_loop") is True:
+        start, end = float(trim["start_sec"]), float(trim["end_sec"])
+        available = float(sync_map.get("master_duration_sec") or 0)
+        if not 0 <= start < end <= available or not 1 <= end-start <= 60:
+            raise ValueError("The selected musical phrase is outside the available master audio.")
+        return {"title": t("full_video"), "start_sec": start, "duration_sec": end-start,
+                "trim_start_sec": start, "trim_end_sec": end, "locked_loop": True}
     if songs and song_choice != "all":
         try:
             song = songs[int(song_choice or 0)]

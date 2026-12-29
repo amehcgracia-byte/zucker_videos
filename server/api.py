@@ -1697,7 +1697,10 @@ def create_app(project_path: str | None = None, dev: bool = False) -> Flask:
         songs = str(body.get("songs") or "").strip() or None
         videos = body.get("videos") or []
         platform = str(body.get("platform") or "youtube")
-        audio_trim = _audio_trim_from_body(body)
+        try:
+            audio_trim = _audio_trim_from_body(body)
+        except ValueError as exc:
+            return error_response("invalid_loop", str(exc), 400)
         spherical_landmarks = _spherical_landmarks_from_body(body)
         spherical_landmark_profiles = body.get("spherical_landmarks_by_source") or {}
         if not isinstance(spherical_landmark_profiles, dict):
@@ -7055,7 +7058,13 @@ def _audio_trim_from_body(body: dict[str, Any]) -> dict[str, float] | None:
     end = body.get("trim_end_sec")
     start_value = _coerce_float(start)
     end_value = _coerce_float(end)
-    trim: dict[str, float] = {}
+    trim: dict[str, Any] = {}
+    if body.get("locked_loop") is True:
+        if (body.get("platform") != "reel" or start_value is None or end_value is None
+                or not math.isfinite(start_value) or not math.isfinite(end_value)
+                or start_value < 0 or not 1 <= end_value-start_value <= 60):
+            raise ValueError("Select a valid musical phrase of 1–60 seconds.")
+        return {"start_sec": start_value, "end_sec": end_value, "locked_loop": True}
     if start_value is not None:
         trim["start_sec"] = max(0.0, start_value)
     if end_value is not None:

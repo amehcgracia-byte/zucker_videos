@@ -1071,6 +1071,10 @@ def _render_plan(
         mux_master = master_path
         loop_applied = False
         loop_duration = sum(_segment_frame_count(segment) for segment in render_segments)/TARGET_EXPORT_FPS
+        locked = bool(musical_loop and musical_loop.get("selection") == "explicit")
+        if locked and (include_bookends or abs(loop_duration-float(musical_loop["duration_sec"])) > 1/TARGET_EXPORT_FPS+.001
+                or abs(audio_anchor-float(musical_loop["start_sec"])) >= .001):
+            raise ValueError("The render timeline no longer matches the selected musical phrase.")
         if (not include_bookends and musical_loop and musical_loop.get("method")=="musical_context_v2"
                 and abs(loop_duration-float(musical_loop["duration_sec"]))<.25
                 and abs(audio_anchor-float(musical_loop["start_sec"]))<.001):
@@ -1083,6 +1087,8 @@ def _render_plan(
                 loop_applied=True
                 project.data["_export_smart_loop"]={**musical_loop,"rendered_duration_sec":loop_duration,"crossfade_sec":.025,"codec_edge_taper_sec":.002}
             except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
+                if locked:
+                    raise ValueError("Could not render the selected audio loop. Select a phrase with enough audio at its end.") from exc
                 warnings.append("Musical loop could not be rendered; original audio kept: "+str(exc))
         has_reel_overlays = platform in {"reel", "reel_horizontal"} and (overlay_config.get("reel_texts") or overlay_config.get("reel_images"))
         if not boundaries and not has_reel_overlays:

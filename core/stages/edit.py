@@ -710,7 +710,12 @@ def _reel_promo_plan_pass(
     requested = max(20.0, min(60.0, float(wizard.get("reel_duration_sec") or 30.0)))
     duration = min(requested, float(window.get("duration_sec") or requested))
     smart_loop = None
-    if wizard.get("smart_loop", True):
+    if window.get("locked_loop") is True:
+        duration = float(window["duration_sec"])
+        smart_loop = {"start_sec": start, "end_sec": start+duration,
+                      "duration_sec": duration, "method": "musical_context_v2",
+                      "selection": "explicit"}
+    elif wizard.get("smart_loop", True):
         from core.smart_loop import select_loop_window
         smart_loop = beats.get("loop_candidate") if "loop_candidate" in beats else select_loop_window(start, duration, beats)
         if smart_loop:
@@ -737,6 +742,8 @@ def _reel_promo_plan_pass(
                 "the video starts at 0s while the audio keeps the requested offset."
             )
         if source_duration > 0 and clip_start + duration > source_duration:
+            if window.get("locked_loop"):
+                raise ValueError("The video does not cover the selected musical phrase. Add footage or select a shorter phrase.")
             duration = max(0.1, source_duration - clip_start)
             warnings.append(
                 f"The video covers only {duration:.1f}s of the requested Reel window; "
