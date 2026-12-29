@@ -855,7 +855,7 @@ def _render_plan(
             segment_paths.append(intro_path)
             phase_times["intro_sec"] = round(time.perf_counter() - phase_started, 3)
         render_segments = _continuous_spherical_render_segments(segments, preserve_authored=platform == "youtube")
-        if _branding_within_content():
+        if _branding_within_content() and not _branding().get('corner_only'):
             elapsed = 0.0
             render_segments = [dict(item) for item in render_segments]
             for item in render_segments:
@@ -5604,7 +5604,7 @@ def _content_branding_identity(segment):
         return None
     asset = _watermark_path()
     stat = asset.stat() if asset else None
-    return {'version': 2, 'window': segment.get('_brand_window'),
+    return {'version': 3, 'corner_only': bool(_branding().get('corner_only')), 'window': segment.get('_brand_window'),
             'asset': str(asset), 'size': stat.st_size if stat else 0,
             'mtime': stat.st_mtime_ns if stat else 0, 'mode': _branding().get('mode')}
 
