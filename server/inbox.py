@@ -770,6 +770,7 @@ def reconcile_registered_inputs(project: Project) -> bool:
     changed = False
     invalidated = False
     kept_videos: list[dict[str, Any]] = []
+    allow_still = project.data.get("settings", {}).get("wizard", {}).get("platform") == "reel"
     for record in project.data.get("inputs", {}).get("videos", []):
         path = Path(record.get("path") or "").expanduser()
         if not path.exists():
@@ -790,8 +791,22 @@ def reconcile_registered_inputs(project: Project) -> bool:
             if record.get("size") != signature["size"] or record.get("mtime") != signature["mtime"]:
                 record["size"], record["mtime"] = signature["size"], signature["mtime"]
                 changed = invalidated = True
-        item = classify_file(path)
+        item = classify_file(path, allow_still=True) if allow_still else classify_file(path)
+        if item["kind"] == "photos" and allow_still:
+            if record.get("media_kind") != "photo" or record.get("status") == "not_a_video":
+                changed = invalidated = True
+            for key, value in {"media_kind": "photo", "filename": path.name, "probe": item["probe"]}.items():
+                if record.get(key) != value:
+                    record[key] = value
+                    changed = True
+            record.pop("status", None)
+            record.pop("not_a_video_reason", None)
+            kept_videos.append(record)
+            continue
         if item["kind"] == "videos":
+            if record.get("media_kind") == "photo":
+                record.pop("media_kind",None)
+                changed = invalidated = True
             for key, value in video_classification_metadata(path).items():
                 if record.get(key) != value:
                     record[key] = value

@@ -504,3 +504,22 @@ def test_m4a_streams_not_filename(tmp_path, monkeypatch):
     result = classify_paths([str(p) for p in (audio, cover, video, broken)])
     assert {item["filename"] for item in result["master"]} == {"audio.m4a", "cover.m4a"}
     assert {item["filename"] for item in result["ignored"]} == {"video.m4a", "broken.m4a"}
+
+def test_reopening_reel_keeps_registered_photo_and_review(tmp_path):
+    from PIL import Image
+    project = create_project("Photo reel", str(tmp_path / "Photo.zuckervid"))
+    photo = tmp_path / "photo.jpg"
+    Image.new("RGB",(32,32),(45,70,100)).save(photo)
+    from server.inbox import classify_file
+    item=classify_file(photo,allow_still=True)
+    assert item["kind"]=="photos"
+    record=file_record(str(photo))
+    record.update(media_kind="photo",filename=photo.name,probe=item["probe"])
+    project.data["settings"]["wizard"]={"platform":"reel"}
+    project.data["inputs"]["videos"]=[record]
+    for stage in ("ingest","cut","edit"):project.data["stages"][stage]["status"]="done"
+    project.save()
+    reconcile_registered_inputs(project)
+    assert project.data["inputs"]["videos"][0]["media_kind"]=="photo"
+    assert project.data["inputs"]["videos"][0].get("status")!="not_a_video"
+    assert project.data["stages"]["edit"]["status"]=="done"
